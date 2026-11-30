@@ -1,0 +1,353 @@
+package io.gitlab.dressedinblack.minie;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.util.AttributeSet;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/** Letterboxed thermal image with hot/cold markers, colour bar and tap-to-measure. */
+public final class ThermalView extends View {
+
+    public interface OnPixelTap {
+        void onPixelTap(int x, int y);
+    }
+
+    public interface OnMarkerRemoved {
+        void onMarkerRemoved();
+    }
+
+    private static final class Marker {
+        final int x, y, color;
+        final float temp;
+
+        Marker(int x, int y, int color, float temp) {
+            this.x = x;
+            this.y = y;
+            this.color = color;
+            this.temp = temp;
+        }
+    }
+
+    private static final int[] MARKER_COLORS = {
+            0xFF00E6FF, 0xFFFFD700, 0xFF3C3CFF, 0xFF32DC32,
+            0xFFFF32FF, 0xFF0091FF, 0xFFC8B446, 0xFFFFFFFF,
+    };
+
+    private Bitmap bitmap;
+    private int[] pixels;
+    private Rect src = new Rect();
+    private int size;
+    private byte[] enhanced;
+
+    private final RectF dst = new RectF();
+    private final RectF bar = new RectF();
+    private final RectF barDrawn = new RectF();
+    private final Paint bitmapPaint = new Paint();
+    private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint boxPaint = new Paint();
+    private final Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint barPaint = new Paint();
+    private Shader barShader;
+    private Palettes.Palette gradientPalette;
+
+    private MinieFrame frame;
+    private Palettes.Palette palette;
+    private int rotation;
+    private final List<Marker> markers = new ArrayList<>();
+    private boolean showCenter;
+    private OnPixelTap tapListener;
+    private OnMarkerRemoved removeListener;
+    private long downTime;
+    private float downX, downY;
+
+    public ThermalView(Context context, AttributeSet attrs) {
+        super(context, attrs);
+        bitmapPaint.setFilterBitmap(false);
+        bitmapPaint.setDither(false);
+        linePaint.setStyle(Paint.Style.STROKE);
+        linePaint.setStrokeWidth(dp(1.5f));
+        textPaint.setTextSize(dp(12));
+        textPaint.setColor(Color.WHITE);
+        textPaint.setShadowLayer(dp(2), 0, 0, Color.BLACK);
+        boxPaint.setColor(0x99000000);
+        framePaint.setStyle(Paint.Style.STROKE);
+        framePaint.setStrokeWidth(dp(1));
+        framePaint.setColor(0xFF2E2E2E);
+    }
+
+    public void setOnPixelTap(OnPixelTap listener) {
+        tapListener = listener;
+    }
+
+    public void setOnMarkerRemoved(OnMarkerRemoved listener) {
+        removeListener = listener;
+    }
+
+    public void setShowCenter(boolean show) {
+        showCenter = show;
+        invalidate();
+    }
+
+    public void setPalette(Palettes.Palette p) {
+        palette = p;
+        if (enhanced != null) renderPixels();
+        invalidate();
+    }
+
+    public void setRotation(int rot) {
+        rotation = ((rot % 4) + 4) % 4;
+        if (enhanced != null) renderPixels();
+        invalidate();
+    }
+
+    public void setFrame(MinieFrame f) {
+        frame = f;
+        invalidate();
+    }
+
+    public MinieFrame frame() {
+        return frame;
+    }
+
+    /** Draws a pre-processed grey image; its size may be 96, 192 or 384 per side. */
+    public void setEnhanced(byte[] gray) {
+        int n = (int) Math.round(Math.sqrt(gray.length));
+        if (n < 1 || n * n != gray.length) {
+            throw new IllegalArgumentException("bad image size " + gray.length);
+        }
+        if (n != size) {
+            size = n;
+            bitmap = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            pixels = new int[gray.length];
+            src = new Rect(0, 0, n, n);
+        }
+        enhanced = gray;
+        if (palette != null) renderPixels();
+        invalidate();
+    }
+
+    private void renderPixels() {
+        if (palette == null || enhanced == null || bitmap == null) return;
+        colorize(pixels);
+        bitmap.setPixels(pixels, 0, size, 0, 0, size, size);
+    }
+
+    private void colorize(int[] out) {
+        int[] argb = palette.argb;
+        byte[] g = enhanced;
+        int n = size;
+        for (int dy = 0; dy < n; dy++) {
+            for (int dx = 0; dx < n; dx++) {
+                int sx, sy;
+                switch (rotation) {
+                    case 1: sx = dy; sy = n - 1 - dx; break;
+                    case 2: sx = n - 1 - dx; sy = n - 1 - dy; break;
+                    case 3: sx = n - 1 - dy; sy = dx; break;
+                    default: sx = dx; sy = dy;
+                }
+                out[dy * n + dx] = argb[g[sy * n + sx] & 0xFF];
+            }
+        }
+    }
+
+    /** Colourised copy with the colour bar and measurement markers, for PNG snapshots. */
+    public Bitmap snapshot(int outSize) {
+        if (palette == null || enhanced == null || bitmap == null) return null;
+        float text = outSize / 48f;
+        int barHeight = Math.round(dp(8) + text * 2 + dp(4));
+        Bitmap b = Bitmap.createBitmap(outSize, outSize + barHeight, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        c.drawBitmap(bitmap, src, new RectF(0, 0, outSize, outSize), bitmapPaint);
+        if (frame != null) {
+            RectF savedDst = new RectF(dst);
+            RectF savedBarDrawn = new RectF(barDrawn);
+            float savedTextSize = textPaint.getTextSize();
+            dst.set(0, 0, outSize, outSize);
+            barDrawn.set(0, 0, 0, 0);
+            textPaint.setTextSize(text);
+            drawBar(c, b.getHeight());
+            drawMarkers(c);
+            textPaint.setTextSize(savedTextSize);
+            dst.set(savedDst);
+            barDrawn.set(savedBarDrawn);
+            barShader = null; // snapshot gradient was built for the snapshot's rect
+        }
+        return b;
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int ow, int oh) {
+        super.onSizeChanged(w, h, ow, oh);
+        float side = Math.min(w, h);
+        dst.set((w - side) / 2f, (h - side) / 2f, (w + side) / 2f, (h + side) / 2f);
+        barDrawn.set(0, 0, 0, 0);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        if (frame == null) {
+            float y = getHeight() / 2f - dp(8);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setColor(0xFFF2F2F2);
+            canvas.drawText("Waiting for MiniE camera", getWidth() / 2f, y, textPaint);
+            textPaint.setColor(0xFF8D8D8D);
+            canvas.drawText("Plug the camera into USB-C OTG", getWidth() / 2f,
+                    y + dp(24), textPaint);
+            textPaint.setColor(Color.WHITE);
+            return;
+        }
+        if (bitmap != null) canvas.drawBitmap(bitmap, src, dst, bitmapPaint);
+        canvas.drawRect(dst.left + dp(0.5f), dst.top + dp(0.5f),
+                dst.right - dp(0.5f), dst.bottom - dp(0.5f), framePaint);
+        drawBar(canvas, getHeight());
+        drawMarkers(canvas);
+        if (palette != null) {
+            label(canvas, palette.name, dst.left + dp(4), dst.bottom - dp(4), Paint.Align.LEFT);
+        }
+    }
+
+    /** Palette strip below the image with the measured range; never covers scene pixels. */
+    private void drawBar(Canvas canvas, float canvasH) {
+        if (palette == null || frame == null || size == 0) return;
+        float strip = textPaint.getTextSize();
+        float top = dst.bottom + dp(8);
+        if (top + strip * 2 + dp(2) > canvasH) return;
+        bar.set(dst.left, top, dst.right, top + strip);
+        if (barShader == null || gradientPalette != palette || !barDrawn.equals(bar)) {
+            // A 2-stop ramp is grey for Iron (black and white endpoints); sample the LUT.
+            int[] colors = new int[17];
+            float[] positions = new float[colors.length];
+            for (int k = 0; k < colors.length; k++) {
+                positions[k] = k / (float) (colors.length - 1);
+                colors[k] = palette.argb[Math.round((1f - positions[k]) * 255f)];
+            }
+            barShader = new LinearGradient(bar.right, bar.top, bar.left, bar.top,
+                    colors, positions, Shader.TileMode.CLAMP);
+            gradientPalette = palette;
+            barDrawn.set(bar);
+        }
+        barPaint.setShader(barShader);
+        canvas.drawRect(bar, barPaint);
+        barPaint.setShader(null);
+
+        float pad = dp(2);
+        float labelY = bar.bottom + strip + pad;
+        float hi = Float.isNaN(frame.tempMax) ? frame.hotC : frame.tempMax;
+        float lo = Float.isNaN(frame.tempMin) ? frame.coldC : frame.tempMin;
+        if (!Float.isNaN(hi)) {
+            label(canvas, "HI " + fmt(hi), bar.right - pad, labelY, Paint.Align.RIGHT);
+        }
+        if (!Float.isNaN(lo)) {
+            label(canvas, "LO " + fmt(lo), bar.left + pad, labelY, Paint.Align.LEFT);
+        }
+    }
+
+    private void drawMarkers(Canvas canvas) {
+        if (showCenter && !Float.isNaN(frame.centerC)) {
+            marker(canvas, MinieFrame.W / 2, MinieFrame.H / 2,
+                    0xFF8D8D8D, "center " + fmt(frame.centerC));
+        }
+        if (frame.hasSpots) {
+            marker(canvas, frame.hotX, frame.hotY, Color.RED, fmt(frame.hotC));
+            marker(canvas, frame.coldX, frame.coldY, Color.WHITE, fmt(frame.coldC));
+        }
+        for (Marker m : markers) {
+            marker(canvas, m.x, m.y, m.color,
+                    Float.isNaN(m.temp) ? null : fmt(m.temp));
+        }
+    }
+
+    private void marker(Canvas canvas, int x, int y, int color, String text) {
+        int[] d = MinieFrame.rotateForward(x, y, rotation);
+        float cell = dst.width() / MinieFrame.W;
+        float px = dst.left + (d[0] + 0.5f) * cell;
+        float py = dst.top + (d[1] + 0.5f) * cell;
+        float arm = cell * 3;
+        linePaint.setColor(color);
+        canvas.drawLine(px - arm, py, px + arm, py, linePaint);
+        canvas.drawLine(px, py - arm, px, py + arm, linePaint);
+        if (text != null) label(canvas, text, px + arm, py - arm, Paint.Align.LEFT);
+    }
+
+    private void label(Canvas canvas, String text, float x, float y, Paint.Align align) {
+        textPaint.setTextAlign(align);
+        float pad = dp(2);
+        float w = textPaint.measureText(text);
+        float left = align == Paint.Align.LEFT ? x : x - w;
+        canvas.drawRect(left - pad, y - textPaint.getTextSize(), left + w + pad, y + pad, boxPaint);
+        canvas.drawText(text, x, y, textPaint);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (frame == null) return true;
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            downTime = event.getEventTime();
+            downX = event.getX();
+            downY = event.getY();
+            return true;
+        }
+        if (event.getAction() != MotionEvent.ACTION_UP) return true;
+        int[] p = pixelAt(event.getX(), event.getY());
+        if (p == null) return true;
+        if (event.getEventTime() - downTime >= ViewConfiguration.getLongPressTimeout()
+                && Math.hypot(event.getX() - downX, event.getY() - downY) < dp(12)) {
+            removeNearest(p[0], p[1]);
+            return true;
+        }
+        markers.add(new Marker(p[0], p[1], MARKER_COLORS[markers.size() % MARKER_COLORS.length],
+                frame.tempAt(p[0], p[1])));
+        invalidate();
+        if (tapListener != null) tapListener.onPixelTap(p[0], p[1]);
+        return true;
+    }
+
+    private int[] pixelAt(float x, float y) {
+        if (dst.width() <= 0) return null;
+        float cell = dst.width() / MinieFrame.W;
+        int dx = (int) ((x - dst.left) / cell);
+        int dy = (int) ((y - dst.top) / cell);
+        if (dx < 0 || dx >= MinieFrame.W || dy < 0 || dy >= MinieFrame.H) return null;
+        return MinieFrame.unrotate(dx, dy, rotation);
+    }
+
+    private void removeNearest(int x, int y) {
+        int best = -1;
+        int bestDistance = Integer.MAX_VALUE;
+        for (int i = 0; i < markers.size(); i++) {
+            Marker m = markers.get(i);
+            int distance = Math.abs(m.x - x) + Math.abs(m.y - y);
+            if (distance < bestDistance) {
+                best = i;
+                bestDistance = distance;
+            }
+        }
+        if (best < 0) return;
+        markers.remove(best);
+        invalidate();
+        if (removeListener != null) removeListener.onMarkerRemoved();
+    }
+
+    static String fmt(float celsius) {
+        if (Float.isNaN(celsius)) return "--.-°C";
+        return String.format(Locale.US, "%.1f°C", celsius);
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+}
