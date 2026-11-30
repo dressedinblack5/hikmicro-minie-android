@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HIKMICRO / HIK vendor id 0x2BDF (11231); MiniE is 0x2BDF:0x0102. -->
+    <usb-device vendor-id="11231" />
+</resources>
