@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="MiniEPopup" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:popupMenuStyle">@style/MiniEPopupMenu</item>
+        <item name="android:textColorPrimary">#F2F2F2</item>
+    </style>
+    <style name="MiniEPopupMenu" parent="@android:style/Widget.Material.PopupMenu">
+        <item name="android:popupBackground">@drawable/popup_bg</item>
+    </style>
+</resources>

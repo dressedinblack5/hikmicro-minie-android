@@ -21,6 +21,7 @@ import android.os.Bundle;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.View;
@@ -115,7 +116,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
 
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
-        row.setPadding(dp(8), dp(4), dp(8), dp(4));
+        row.setPadding(dp(12), dp(4), dp(12), dp(4));
         row.addView(button("Palette", false, v -> cyclePalette()));
         row.addView(button("Freeze", false, v -> toggleFreeze()));
         saveButton = button("Save", true, v -> savePng());
@@ -130,7 +131,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setGravity(Gravity.CENTER);
-        row2.setPadding(dp(8), dp(0), dp(8), dp(4));
+        row2.setPadding(dp(12), dp(0), dp(12), dp(4));
         enhanceButton = button("Enhance", false, v -> showEnhanceMenu());
         row2.addView(enhanceButton);
         centerButton = button("Center", false, v -> {
@@ -145,12 +146,14 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         measurements.setTextColor(0xFFF2F2F2);
         measurements.setLines(2);
         measurements.setPadding(dp(16), dp(8), dp(16), dp(2));
+        measurements.setFontFeatureSettings("tnum");
 
         status = new TextView(this);
         status.setText("Checking camera...");
         status.setTextColor(0xFF8D8D8D);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         status.setPadding(dp(16), dp(2), dp(16), dp(12));
+        status.setFontFeatureSettings("tnum");
 
         root.addView(view);
         root.addView(row);
@@ -174,7 +177,6 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         view.setPalette(palettes.get(paletteIndex));
         view.setRotation(rotation);
         view.setShowCenter(showCenter);
-        view.setOnPaletteCycle(this::cyclePalette);
         updateButtons();
 
         registerUsbReceiver();
@@ -197,13 +199,10 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(8));
         int base = primary ? 0xFFFFB74D : 0xFF1C1C1C;
-        if (!primary) {
-            background.setColor(new ColorStateList(
-                    new int[][]{new int[]{android.R.attr.state_pressed}, new int[]{}},
-                    new int[]{0xFF2B2B2B, base}));
-        } else {
-            background.setColor(base);
-        }
+        int pressed = primary ? 0xFFE0A040 : 0xFF2B2B2B;
+        background.setColor(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_pressed}, new int[]{}},
+                new int[]{pressed, base}));
         b.setBackground(background);
         b.setTextColor(ColorStateList.valueOf(primary ? 0xFF1A1208 : 0xFFF2F2F2));
         b.setOnClickListener(l);
@@ -470,7 +469,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private void showEnhanceMenu() {
-        PopupMenu popup = new PopupMenu(this, enhanceButton);
+        PopupMenu popup = new PopupMenu(new ContextThemeWrapper(this, R.style.MiniEPopup), enhanceButton);
         Menu menu = popup.getMenu();
         menu.add(0, 1, 0, "EMA: " + (enhance.smooth ? "on" : "off"));
         menu.add(0, 2, 1, "Sharp: " + (enhance.sharp ? "on" : "off"));
@@ -505,7 +504,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private void showImageMenu() {
-        PopupMenu popup = new PopupMenu(this, imageButton);
+        PopupMenu popup = new PopupMenu(new ContextThemeWrapper(this, R.style.MiniEPopup), imageButton);
         Menu menu = popup.getMenu();
         menu.add(0, 1, 0, "Rotate: " + (rotation == 0 ? "0°" : rotation == 1 ? "90°" : rotation == 2 ? "180°" : "270°"));
         menu.add(0, 2, 1, "Flip H: " + (view.getFlipH() ? "on" : "off"));

@@ -29,16 +29,6 @@ public final class ThermalView extends View {
         void onMarkerRemoved();
     }
 
-    public interface OnPaletteCycle {
-        void onPaletteCycle();
-    }
-
-    private OnPaletteCycle paletteCycleListener;
-
-    public void setOnPaletteCycle(OnPaletteCycle listener) {
-        paletteCycleListener = listener;
-    }
-
     private static final class Marker {
         final int x, y, color;
         final float temp;
@@ -391,12 +381,6 @@ public final class ThermalView extends View {
             return true;
         }
         if (event.getAction() != MotionEvent.ACTION_UP) return true;
-
-        // Check if tap is on the color bar (cycle palette)
-        if (bar != null && bar.contains(event.getX(), event.getY())) {
-            if (paletteCycleListener != null) paletteCycleListener.onPaletteCycle();
-            return true;
-        }
 
         int[] p = pixelAt(event.getX(), event.getY());
         if (p == null) return true;
