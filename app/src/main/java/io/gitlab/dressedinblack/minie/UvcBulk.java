@@ -78,10 +78,6 @@ public final class UvcBulk implements Runnable {
         this.listener = listener;
     }
 
-    public Mode mode() {
-        return mode;
-    }
-
     /** Claims the streaming interface and commits the first frame. Blocking. */
     public synchronized boolean open() {
         if (closed) return false;
@@ -108,7 +104,7 @@ public final class UvcBulk implements Runnable {
         }
         Mode pick = choose(modes);
         if (pick == null) {
-            listener.onError("No usable UVC mode");
+            listener.onError("No 96x176 UVC mode on this camera");
             close();
             return false;
         }
@@ -130,9 +126,14 @@ public final class UvcBulk implements Runnable {
             close();
             return false;
         }
-        boolean alt = connection.setInterface(iface);
+        if (!connection.setInterface(iface)) {
+            listener.onError("Cannot select UVC streaming alt setting "
+                    + iface.getAlternateSetting());
+            close();
+            return false;
+        }
         Log.d(TAG, "claim if" + iface.getId() + " alt=" + iface.getAlternateSetting()
-                + " setInterface=" + alt + " ep=0x" + Integer.toHexString(endpoint.getAddress())
+                + " ep=0x" + Integer.toHexString(endpoint.getAddress())
                 + " maxPkt=" + endpoint.getMaxPacketSize());
 
         if (!probe(pick)) {
@@ -169,22 +170,20 @@ public final class UvcBulk implements Runnable {
         return null;
     }
 
-    /** Prefer the exact 96x176 YUYV stream, then the largest 96-wide mode. */
+    /** Only 96x176 YUYV is MiniE data; another advertised mode would decode as noise. */
     private static Mode choose(List<Mode> modes) {
         for (Mode m : modes) if (m.width == 96 && m.height == 176) return m;
-        Mode best = null;
-        for (Mode m : modes) {
-            if (m.width != 96) continue;
-            if (best == null || (long) m.width * m.height > (long) best.width * best.height) best = m;
-        }
-        return best != null ? best : modes.get(0);
+        return null;
     }
 
     private boolean probe(Mode m) {
-        int r = setProbe(m, m.interval100ns);
-        if (r < 0 && m.defaultInterval100ns != m.interval100ns) {
-            Log.w(TAG, "probe rejected " + m.interval100ns + ", retrying default " + m.defaultInterval100ns);
-            r = setProbe(m, m.defaultInterval100ns);
+        long interval = m.interval100ns;
+        int r = setProbe(m, interval);
+        if (r < 0 && m.defaultInterval100ns != interval) {
+            Log.w(TAG, "probe rejected " + interval
+                    + ", retrying default " + m.defaultInterval100ns);
+            interval = m.defaultInterval100ns;
+            r = setProbe(m, interval);
         }
         if (r < 0) {
             listener.onError("UVC SET_CUR probe failed (" + r + ")");
@@ -197,7 +196,7 @@ public final class UvcBulk implements Runnable {
         fallback[0] = 0x01;
         fallback[2] = (byte) m.formatIndex;
         fallback[3] = (byte) m.frameIndex;
-        putU32(fallback, 4, m.interval100ns);
+        putU32(fallback, 4, interval);
         byte[] commit = got >= 26 ? Arrays.copyOf(resp, got) : fallback;
         int c = connection.controlTransfer(0x21, 0x01, 0x0200, m.ifNum, commit, commit.length, 1000);
         if (c < 0) {
@@ -248,54 +247,68 @@ public final class UvcBulk implements Runnable {
                         Log.w(TAG, message);
                     }
                 });
-        int errors = 0;
         int reads = 0;
-        while (running && !closed) {
-            int n = connection.bulkTransfer(endpoint, chunk, chunk.length, 1000);
-            if (reads++ < 10) Log.d(TAG, "read n=" + n);
-            if (n < 0) {
-                if (++errors > 300) {
-                    listener.onError("USB read failing repeatedly");
-                    break;
+        long lastRead = System.currentTimeMillis();
+        try {
+            while (running && !closed) {
+                int n = connection.bulkTransfer(endpoint, chunk, chunk.length, 1000);
+                if (reads++ < 10) Log.d(TAG, "read n=" + n);
+                if (n < 0) {
+                    if (System.currentTimeMillis() - lastRead > 5000) {
+                        listener.onError("USB reads failing for 5 s, stopping");
+                        break;
+                    }
+                    sleep(5);
+                    continue;
                 }
-                sleep(5);
-                continue;
-            }
-            errors = 0;
-            byte[] frame = assembler.feed(chunk, n);
-            if (frame != null) {
-                if (assembler.frames() % 25 == 0) {
-                    Log.d(TAG, "frame " + assembler.frames());
+                lastRead = System.currentTimeMillis();
+                byte[] frame = assembler.feed(chunk, n);
+                if (frame != null) {
+                    if (assembler.frames() % 25 == 0) {
+                        Log.d(TAG, "frame " + assembler.frames());
+                    }
+                    listener.onFrame(frame);
                 }
-                listener.onFrame(frame);
             }
+        } finally {
+            Log.d(TAG, "reader stopped after " + assembler.frames() + " frames, "
+                    + assembler.eofs() + " eofs");
+            closeConnection();
         }
-        Log.d(TAG, "reader stopped after " + assembler.frames() + " frames, "
-                + assembler.eofs() + " eofs");
     }
 
     public void close() {
         // Set the flag before taking the lock so an in-flight open() can abort
         // instead of finishing after the app has released the camera.
         closed = true;
+        Thread t;
         synchronized (this) {
             running = false;
-            Thread t = thread;
+            t = thread;
             thread = null;
-            if (t != null) {
-                t.interrupt();
-                try {
-                    t.join(1500);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            if (connection != null) {
-                if (iface != null) connection.releaseInterface(iface);
-                connection.close();
-                connection = null;
+        }
+        if (t != null) {
+            t.interrupt();
+            try {
+                t.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
+        if (t != null && t.isAlive()) {
+            // Never close a descriptor the reader may still be using: it closes
+            // it in its own finally once the in-flight transfer returns.
+            Log.w(TAG, "reader still alive, leaving the close to it");
+            return;
+        }
+        closeConnection();
+    }
+
+    private synchronized void closeConnection() {
+        if (connection == null) return;
+        if (iface != null) connection.releaseInterface(iface);
+        connection.close();
+        connection = null;
     }
 
     private static List<Mode> parseModes(byte[] raw) {
@@ -303,6 +316,7 @@ public final class UvcBulk implements Runnable {
         if (raw == null) return modes;
         int vsIfNum = -1;
         int formatIndex = -1;
+        boolean yuy2 = false;
         int i = 0;
         while (i + 1 < raw.length) {
             int len = raw[i] & 0xFF;
@@ -314,6 +328,7 @@ public final class UvcBulk implements Runnable {
                         && (raw[i + 6] & 0xFF) == VS_SUBCLASS;
                 vsIfNum = vs ? (raw[i + 2] & 0xFF) : -1;
                 formatIndex = -1;
+                yuy2 = false;
                 Log.d(TAG, "iface if" + (raw[i + 2] & 0xFF) + " alt" + (raw[i + 3] & 0xFF)
                         + " class" + (raw[i + 5] & 0xFF) + "/" + (raw[i + 6] & 0xFF)
                         + " eps" + (raw[i + 4] & 0xFF));
@@ -321,6 +336,9 @@ public final class UvcBulk implements Runnable {
                 int subtype = raw[i + 2] & 0xFF;
                 if (subtype == 0x04 && len >= 5) {
                     formatIndex = raw[i + 3] & 0xFF;
+                    // "YUY2" in little-endian GUID form; NV12 and friends decode as noise.
+                    yuy2 = len >= 9 && raw[i + 5] == 'Y' && raw[i + 6] == 'U'
+                            && raw[i + 7] == 'Y' && raw[i + 8] == '2';
                     Log.d(TAG, "  fmt" + formatIndex + " subtype4 guid=" + guid(raw, i + 5, len));
                 } else if (subtype == 0x05 && formatIndex >= 0 && len >= 26) {
                     int frameIndex = raw[i + 3] & 0xFF;
@@ -328,7 +346,7 @@ public final class UvcBulk implements Runnable {
                     int h = u16(raw, i + 7);
                     long defaultInterval = u32(raw, i + 21);
                     long fastest = fastestInterval(raw, i, end);
-                    if (w > 0 && h > 0) {
+                    if (yuy2 && w > 0 && h > 0) {
                         modes.add(new Mode(vsIfNum, formatIndex, frameIndex, w, h,
                                 fastest != 0 ? fastest : defaultInterval, defaultInterval));
                     }

@@ -32,12 +32,12 @@ final class Enhance {
     private boolean emaSeeded;
     private SuperRes sr2, sr4;
 
-    /** Defaults match the desktop app: smoothing off, sharpening on, SR off. */
-    boolean smooth;
-    boolean claheOn;
-    boolean sharp = true;
-    int scale = 2;
-    boolean raw;
+    /** Defaults match the desktop app: smoothing off, sharpening on, SuperIR 2x. */
+    volatile boolean smooth;
+    volatile boolean claheOn;
+    volatile boolean sharp = true;
+    volatile int scale = 2;
+    volatile boolean raw;
     private String srError;
 
     Enhance(AssetManager assets) {
@@ -53,7 +53,7 @@ final class Enhance {
         src = ok ? new Mat(MinieFrame.H, MinieFrame.W, CvType.CV_8UC1) : null;
         blur = ok ? new Mat(MinieFrame.H, MinieFrame.W, CvType.CV_8UC1) : null;
         dst = ok ? new Mat(MinieFrame.H, MinieFrame.W, CvType.CV_8UC1) : null;
-        clahe = ok ? Imgproc.createCLAHE(3.0, new Size(8, 8)) : null;
+        clahe = ok ? Imgproc.createCLAHE(2.0, new Size(8, 8)) : null;
     }
 
     /** The reader thread and UI toggles share these Mats and the EMA state. */
@@ -65,6 +65,11 @@ final class Enhance {
 
     synchronized String srError() {
         return srError;
+    }
+
+    /** False when OpenCV could not load; only the pure-Java stages still work. */
+    boolean available() {
+        return cv;
     }
 
     synchronized byte[] process(MinieFrame f) {
@@ -131,7 +136,7 @@ final class Enhance {
             return net.upscale(g);
         } catch (Exception e) {
             if (srError == null) Log.w(TAG, "SuperIR unavailable: " + e);
-            srError = e.getMessage();
+            srError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             return g;
         }
     }

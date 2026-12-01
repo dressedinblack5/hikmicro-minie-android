@@ -57,8 +57,10 @@ public final class MinieFrame {
         for (int i = 0; i < TAIL_WORDS; i++) t[i] = u16(raw, TAIL_OFFSET + i * 2);
         tail = t;
 
-        boolean valid = t[0] == 0xFFFF && t[1] == 0xEEEE;
-        for (int i = 2; valid && i < TAIL_WORDS; i++) valid = t[i] != 0;
+        // 0 per-mille is a legal edge spot; all-zero codes still mean no telemetry.
+        boolean valid = t[0] == 0xFFFF && t[1] == 0xEEEE
+                && t[3] <= 1000 && t[4] <= 1000 && t[6] <= 1000 && t[7] <= 1000
+                && (t[2] | t[5] | t[8] | t[9]) != 0;
         hasSpots = valid;
         if (!valid) {
             hotX = hotY = coldX = coldY = -1;
@@ -129,6 +131,22 @@ public final class MinieFrame {
             case 3: return new int[]{W - 1 - y, x};
             default: return new int[]{x, y};
         }
+    }
+
+    /** Source pixel to the displayed grid after rotation, then horizontal/vertical flip. */
+    static int[] toDisplay(int x, int y, int rot, boolean flipH, boolean flipV) {
+        int[] r = rotateForward(x, y, rot);
+        return new int[]{
+                flipH ? W - 1 - r[0] : r[0],
+                flipV ? H - 1 - r[1] : r[1]
+        };
+    }
+
+    /** Inverse of {@link #toDisplay}: displayed pixel back to the source grid. */
+    static int[] fromDisplay(int x, int y, int rot, boolean flipH, boolean flipV) {
+        int fx = flipH ? W - 1 - x : x;
+        int fy = flipV ? H - 1 - y : y;
+        return unrotate(fx, fy, rot);
     }
 
     private static int clamp(int perMille) {

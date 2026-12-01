@@ -20,12 +20,13 @@ protocol and bulk payload framing; it shares no code with GPL reference apps.
 
 ## Build
 
-Requirements: JDK 17+ and the Android SDK (platform 34, build-tools 34.0.0).
+Requirements: JDK 17 or 21 (JDK 27 breaks AGP 8.5.2's `jlink` transform) and the
+Android SDK (platform 34, build-tools 34.0.0). Point `JAVA_HOME` at the JDK.
 
 ```bash
 echo "sdk.dir=$HOME/.local/android-sdk" > local.properties
 ./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
-./gradlew test                   # MinieFrame decoder tests (no device needed)
+./gradlew test                   # decoder + UVC framing tests (no device needed)
 ```
 
 Unit tests run on the host JVM; they need no camera.
@@ -51,7 +52,7 @@ permission. Then:
 | **Freeze** | stop updating; tap pixels to measure the frozen frame |
 | **Save** | PNG to `Pictures/MiniE` (API 29+) or app-external `Pictures/`; horizontal colour bar, HI/LO range and markers baked in |
 | **Rotate** | 90° steps |
-| **Raw** | bypass EMA, sharp and SuperIR; off by default |
+| **Raw** | bypass EMA, CLAHE, sharp and SuperIR; off by default |
 | **Enhance** | one menu for EMA (α 0.35, off by default), Sharp (on by default), SuperIR (2x → 4x → off → 2x, 2x by default) and CLAHE (clipLimit 3, 8x8 tiles, off by default) |
 | **Center** | show/hide the centre-temperature cross (off by default) |
 | tap image | add a marker at that pixel with a rotating colour and show its temperature |
@@ -59,10 +60,12 @@ permission. Then:
 
 The horizontal colour bar below the image runs cold (LO, left) to hot
 (HI, right) using the temperature map's extremes (hot / cold spot fallback);
-it never covers scene pixels. The measurement line shows only the latest tap result;
-centre/hot/cold readings stay on their markers and the colour bar. Taps accumulate
+it never covers scene pixels. The measurement line shows the latest tap result,
+or the scene mean when no marker is active; centre/hot/cold readings stay on their
+markers and the colour bar. Taps accumulate
 coloured markers; long-press removes the nearest one. The status bar shows
-palette, frame count, measured fps and the active enhancement flags. The image
+palette, frame count, measured fps and the active enhancement flags, plus
+`no OpenCV` if the native library failed to load. The image
 is auto-gained per frame (min → max counts).
 
 The screen stays on while the app is open. Unplugging the camera stops the
@@ -77,10 +80,12 @@ official camera app can claim the device.
   counts, plus the ten summary words at offset `172*192` (magic `0xFFFF 0xEEEE`)
   carrying hot/cold pixel positions and temperatures (`code/64 - 50` °C). Fits a
   per-pixel temperature map through the two hot/cold samples.
-- `UvcBulk` — finds the VideoStreaming interface, picks 96x176, issues
-  SET_CUR/GET_CUR probe + COMMIT, then reads the bulk endpoint, stripping
+- `UvcBulk` — finds the VideoStreaming interface, requires the exact 96x176
+  YUY2 mode (another mode or pixel format is rejected rather than guessed),
+  issues SET_CUR/GET_CUR probe + COMMIT, then reads the bulk endpoint, stripping
   2-byte UVC headers and ending each frame at the header's EOF flag. A fixed
-  byte count would drift if the stream is joined mid-frame.
+  byte count would drift if the stream is joined mid-frame; five seconds of
+  failed transfers stop the reader.
 - `Palettes` — built-in Iron ramp + `assets/colormaps/*.txt`: the 12 desktop
   OpenCV LUTs in the desktop order, then the 8 HIK LUTs (including the
   `MultiYLBule` typo), then Gray.
@@ -108,6 +113,8 @@ official camera app can claim the device.
 
 Galaxy Note 9 (Android 10) with the MiniE on OTG: streaming endpoint is bulk
 (EP 0x81, 512-byte packets), 25 fps, probe/commit accepted; palette cycling,
-freeze, rotate, tap measurement and PNG saving all verified. EMA, Raw,
-colour bar and SuperIR x2/x4 were verified on the same setup; SR and unsharp
-use the stock OpenCV 4.9 runtime. Android 11+ builds are untested on hardware.
+freeze (also across Home/return), rotate, centre cross, tap measurement and
+PNG saving to MediaStore verified. EMA, CLAHE, Sharp, Raw, colour bar and
+SuperIR x2/x4 were verified live, as was restoring palette, rotation,
+centre and the enhancement flags after process death; SR and unsharp use the
+stock OpenCV 4.9 runtime. Android 11+ builds are untested on hardware.

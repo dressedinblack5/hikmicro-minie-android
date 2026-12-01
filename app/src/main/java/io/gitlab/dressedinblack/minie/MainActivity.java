@@ -37,6 +37,11 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class MainActivity extends Activity implements UvcBulk.Listener {
 
@@ -51,17 +56,21 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private String tapText;
     private Palettes palettes;
     private Enhance enhance;
-    private Button enhanceButton, centerButton, rawButton, saveButton;
+    private Button enhanceButton, centerButton, rawButton, saveButton, imageButton;
     private int paletteIndex;
     private int rotation;
-    private boolean frozen;
+    private volatile boolean frozen;
     private boolean showCenter;
-    private int frames;
+    private volatile int frames;
+    private int badFrames;
     private long fpsSince;
     private int fpsCount;
-    private float fps;
+    private volatile float fps;
     private volatile UvcBulk uvc;
     private BroadcastReceiver usbReceiver;
+    private final AtomicReference<MinieFrame> pending = new AtomicReference<>();
+    private final AtomicBoolean enhancing = new AtomicBoolean();
+    private ExecutorService pipeline;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -111,10 +120,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         row.addView(button("Freeze", false, v -> toggleFreeze()));
         saveButton = button("Save", true, v -> savePng());
         row.addView(saveButton);
-        row.addView(button("Rotate", false, v -> {
-            rotation = (rotation + 1) % 4;
-            view.setRotation(rotation);
-        }));
+        imageButton = button("View", false, v -> showImageMenu());
+        row.addView(imageButton);
         rawButton = button("Raw", false, v -> {
             enhance.raw = !enhance.raw;
             reprocess();
@@ -151,7 +158,23 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         root.addView(measurements);
         root.addView(status);
         setContentView(root);
+        if (savedInstanceState != null) {
+            paletteIndex = savedInstanceState.getInt("palette", 0);
+            rotation = savedInstanceState.getInt("rotation", 0);
+            showCenter = savedInstanceState.getBoolean("center", false);
+            enhance.smooth = savedInstanceState.getBoolean("smooth", enhance.smooth);
+            enhance.claheOn = savedInstanceState.getBoolean("clahe", enhance.claheOn);
+            enhance.sharp = savedInstanceState.getBoolean("sharp", enhance.sharp);
+            enhance.raw = savedInstanceState.getBoolean("raw", enhance.raw);
+            enhance.scale = savedInstanceState.getInt("scale", enhance.scale);
+            view.setFlipH(savedInstanceState.getBoolean("flipH", false));
+            view.setFlipV(savedInstanceState.getBoolean("flipV", false));
+        }
+        pipeline = Executors.newSingleThreadExecutor(r -> new Thread(r, "minie-enhance"));
         view.setPalette(palettes.get(paletteIndex));
+        view.setRotation(rotation);
+        view.setShowCenter(showCenter);
+        view.setOnPaletteCycle(this::cyclePalette);
         updateButtons();
 
         registerUsbReceiver();
@@ -262,15 +285,12 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         manager.requestPermission(device, pi);
     }
 
-    /** Accepts the MiniE (0x2BDF with a VideoStreaming interface), then any UVC camera. */
+    /** Accepts only the MiniE vendor: frame bytes decode as this sensor alone. */
     private static UsbDevice findCamera(UsbManager manager) {
-        UsbDevice fallback = null;
         for (UsbDevice d : manager.getDeviceList().values()) {
-            if (!isCamera(d)) continue;
-            if (d.getVendorId() == VENDOR_ID) return d;
-            if (fallback == null) fallback = d;
+            if (d.getVendorId() == VENDOR_ID && isCamera(d)) return d;
         }
-        return fallback;
+        return null;
     }
 
     private static boolean isCamera(UsbDevice d) {
@@ -289,7 +309,10 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         uvc = bulk;
         status.setText("Opening " + device.getProductName() + "...");
         new Thread(() -> {
-            if (!bulk.open()) return;
+            if (!bulk.open()) {
+                if (uvc == bulk) uvc = null;
+                return;
+            }
             bulk.start();
         }, "uvc-open").start();
     }
@@ -297,6 +320,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private void stopStream() {
         UvcBulk old = uvc;
         uvc = null;
+        pending.set(null);
         if (old != null) old.close();
     }
 
@@ -314,9 +338,11 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         try {
             f = MinieFrame.decode(data);
         } catch (IllegalArgumentException e) {
-            runOnUiThread(() -> {
-                if (uvc != null) status.setText("Bad frame: " + e.getMessage());
-            });
+            if (++badFrames % 50 == 1) {
+                runOnUiThread(() -> {
+                    if (uvc != null) status.setText("Bad frame: " + e.getMessage());
+                });
+            }
             return;
         }
         frames++;
@@ -334,16 +360,47 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                     + " c0=" + f.counts[0] + " cMid=" + f.counts[MinieFrame.COUNTS / 2]
                     + " cLast=" + f.counts[MinieFrame.COUNTS - 1]);
         }
-        byte[] enhanced = enhance.process(f);
-        runOnUiThread(() -> {
-            if (uvc == null) return;
-            view.setFrame(f);
-            view.setEnhanced(enhanced);
-            if (frames % 5 == 0) {
-                measurements.setText(measureText());
-                updateStatus(f);
+        submit(f);
+    }
+
+    /** Latest frame wins, so the USB reader never waits on SuperIR. */
+    private void submit(MinieFrame f) {
+        pending.set(f);
+        if (!enhancing.compareAndSet(false, true)) return;
+        try {
+            pipeline.execute(this::drain);
+        } catch (RejectedExecutionException e) {
+            enhancing.set(false);
+        }
+    }
+
+    private void drain() {
+        while (true) {
+            MinieFrame f = pending.getAndSet(null);
+            if (f == null) {
+                enhancing.set(false);
+                if (pending.get() == null || !enhancing.compareAndSet(false, true)) return;
+                continue;
             }
-        });
+            byte[] enhanced;
+            try {
+                enhanced = enhance.process(f);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "enhance failed", e);
+                continue;
+            }
+            int shot = frames;
+            runOnUiThread(() -> {
+                // A frozen view holds its own frame and has no stream (onPause closed it).
+                if (uvc == null && !frozen) return;
+                view.setFrame(f);
+                view.setEnhanced(enhanced);
+                if (shot % 5 == 0) {
+                    measurements.setText(measureText());
+                    updateStatus(f);
+                }
+            });
+        }
     }
 
     @Override
@@ -361,15 +418,31 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private String measureText() {
-        return tapText == null ? "" : tapText;
+        if (tapText != null) return tapText;
+        MinieFrame f = view.frame();
+        if (f == null) return "";
+        if (!f.hasSpots) return "no telemetry";
+        byte[] g = Enhance.gray(f);
+        float mean = 0;
+        for (int i = 0; i < g.length; i++) mean += g[i] & 0xFF;
+        mean /= g.length;
+
+        float tempMin = f.coldC;
+        float tempMax = f.hotC;
+        if (!Float.isNaN(f.tempMin)) tempMin = f.tempMin;
+        if (!Float.isNaN(f.tempMax)) tempMax = f.tempMax;
+        float tMean = tempMin + (mean / 255f) * (tempMax - tempMin);
+
+        return String.format(Locale.US, "mean %.1f°C", tMean);
     }
 
     private void updateStatus(MinieFrame f) {
-        if (!frozen) status.setText(statusText(f) + flags() + "  |  tap to measure");
+        if (!frozen) status.setText(statusText(f) + flags() + " | tap to measure");
     }
 
     private String flags() {
         StringBuilder sb = new StringBuilder();
+        if (!enhance.available()) sb.append(" · no OpenCV");
         if (enhance.raw) {
             sb.append(" · RAW");
         } else {
@@ -377,6 +450,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             if (enhance.claheOn) sb.append(" · CLAHE");
             if (enhance.sharp) sb.append(" · sharp");
             if (enhance.scale > 1) sb.append(" · SR").append(enhance.scale).append('x');
+            if (view.getFlipH()) sb.append(" · FlipH");
+            if (view.getFlipV()) sb.append(" · FlipV");
             if (enhance.srError() != null) sb.append(" · SR failed");
         }
         return sb.toString();
@@ -386,6 +461,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         enhanceButton.setText("Enhance");
         enhanceButton.setTextColor(toggleColor(enhance.smooth || enhance.claheOn
                 || enhance.sharp || enhance.scale > 1));
+        imageButton.setText("View");
+        imageButton.setTextColor(toggleColor(rotation != 0 || view.getFlipH() || view.getFlipV()));
         rawButton.setText("Raw");
         rawButton.setTextColor(toggleColor(enhance.raw));
         centerButton.setText("Center");
@@ -427,16 +504,46 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         popup.show();
     }
 
+    private void showImageMenu() {
+        PopupMenu popup = new PopupMenu(this, imageButton);
+        Menu menu = popup.getMenu();
+        menu.add(0, 1, 0, "Rotate: " + (rotation == 0 ? "0°" : rotation == 1 ? "90°" : rotation == 2 ? "180°" : "270°"));
+        menu.add(0, 2, 1, "Flip H: " + (view.getFlipH() ? "on" : "off"));
+        menu.add(0, 3, 2, "Flip V: " + (view.getFlipV() ? "on" : "off"));
+        popup.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 1:
+                    rotation = (rotation + 1) % 4;
+                    view.setRotation(rotation);
+                    updateButtons();
+                    reprocess();
+                    break;
+                case 2:
+                    view.setFlipH(!view.getFlipH());
+                    reprocess();
+                    break;
+                case 3:
+                    view.setFlipV(!view.getFlipV());
+                    reprocess();
+                    break;
+                default:
+                    return false;
+            }
+            return true;
+        });
+        popup.show();
+    }
+
     private static int toggleColor(boolean active) {
         return active ? 0xFFFFB74D : 0xFFB8B8B8;
     }
 
-    /** Re-renders the last frame immediately after a toggle, even while frozen. */
+    /** Requeues the last frame after a toggle, even while frozen. */
     private void reprocess() {
         MinieFrame f = view.frame();
         updateButtons();
         if (f == null) return;
-        view.setEnhanced(enhance.process(f));
+        submit(f);
         measurements.setText(measureText());
         updateStatus(f);
     }
@@ -454,6 +561,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         if (!frozen) {
             fpsSince = System.currentTimeMillis();
             fpsCount = 0;
+            if (uvc == null) connect();
         }
         status.setTextColor(frozen ? 0xFFFFB74D : 0xFF8D8D8D);
         status.setText(frozen ? "Frozen — tap a pixel to measure" : "Live");
@@ -473,10 +581,19 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                 values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
                 values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
                 values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MiniE");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
                 Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
                 if (uri == null) throw new IllegalStateException("MediaStore insert failed");
-                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                    out.compress(Bitmap.CompressFormat.PNG, 100, os);
+                try {
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        out.compress(Bitmap.CompressFormat.PNG, 100, os);
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    getContentResolver().update(uri, done, null, null);
+                } catch (Exception e) {
+                    getContentResolver().delete(uri, null, null);
+                    throw e;
                 }
             } else {
                 File dir = new File(getExternalFilesDir(null), "Pictures");
@@ -503,7 +620,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     protected void onResume() {
         super.onResume();
         if (usbReceiver == null) registerUsbReceiver();
-        if (uvc == null && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        // While frozen we hold the last frame, so leave the camera closed until unfreeze.
+        if (!frozen && uvc == null
+                && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             connect();
         }
     }
@@ -516,10 +635,27 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("palette", paletteIndex);
+        outState.putInt("rotation", rotation);
+        // A freeze holds the last frame, which a new process does not have.
+        outState.putBoolean("center", showCenter);
+        outState.putBoolean("smooth", enhance.smooth);
+        outState.putBoolean("clahe", enhance.claheOn);
+        outState.putBoolean("sharp", enhance.sharp);
+        outState.putBoolean("raw", enhance.raw);
+        outState.putInt("scale", enhance.scale);
+        outState.putBoolean("flipH", view.getFlipH());
+        outState.putBoolean("flipV", view.getFlipV());
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         stopStream();
         unregisterUsbReceiver();
+        pipeline.shutdownNow();
     }
 
     private int dp(int v) {

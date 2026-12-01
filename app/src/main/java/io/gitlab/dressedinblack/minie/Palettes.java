@@ -49,11 +49,6 @@ public final class Palettes {
         return palettes.get(Math.floorMod(index, palettes.size()));
     }
 
-    public Palette byName(String name) {
-        for (Palette p : palettes) if (p.name.equals(name)) return p;
-        return palettes.get(0);
-    }
-
     private static Palette iron() {
         Palette p = new Palette("Iron");
         int[] pos = {0, 64, 128, 192, 255};

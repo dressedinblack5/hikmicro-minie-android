@@ -29,6 +29,16 @@ public final class ThermalView extends View {
         void onMarkerRemoved();
     }
 
+    public interface OnPaletteCycle {
+        void onPaletteCycle();
+    }
+
+    private OnPaletteCycle paletteCycleListener;
+
+    public void setOnPaletteCycle(OnPaletteCycle listener) {
+        paletteCycleListener = listener;
+    }
+
     private static final class Marker {
         final int x, y, color;
         final float temp;
@@ -69,6 +79,7 @@ public final class ThermalView extends View {
     private int rotation;
     private final List<Marker> markers = new ArrayList<>();
     private boolean showCenter;
+    private boolean flipH, flipV;
     private OnPixelTap tapListener;
     private OnMarkerRemoved removeListener;
     private long downTime;
@@ -114,6 +125,26 @@ public final class ThermalView extends View {
         invalidate();
     }
 
+    public void setFlipH(boolean flip) {
+        flipH = flip;
+        if (enhanced != null) renderPixels();
+        invalidate();
+    }
+
+    public void setFlipV(boolean flip) {
+        flipV = flip;
+        if (enhanced != null) renderPixels();
+        invalidate();
+    }
+
+    public boolean getFlipH() {
+        return flipH;
+    }
+
+    public boolean getFlipV() {
+        return flipV;
+    }
+
     public void setFrame(MinieFrame f) {
         frame = f;
         invalidate();
@@ -152,12 +183,15 @@ public final class ThermalView extends View {
         int n = size;
         for (int dy = 0; dy < n; dy++) {
             for (int dx = 0; dx < n; dx++) {
+                // Apply flip to source coordinates first
+                int fx = flipH ? n - 1 - dx : dx;
+                int fy = flipV ? n - 1 - dy : dy;
                 int sx, sy;
                 switch (rotation) {
-                    case 1: sx = dy; sy = n - 1 - dx; break;
-                    case 2: sx = n - 1 - dx; sy = n - 1 - dy; break;
-                    case 3: sx = n - 1 - dy; sy = dx; break;
-                    default: sx = dx; sy = dy;
+                    case 1: sx = fy; sy = n - 1 - fx; break;
+                    case 2: sx = n - 1 - fx; sy = n - 1 - fy; break;
+                    case 3: sx = n - 1 - fy; sy = fx; break;
+                    default: sx = fx; sy = fy;
                 }
                 out[dy * n + dx] = argb[g[sy * n + sx] & 0xFF];
             }
@@ -254,6 +288,45 @@ public final class ThermalView extends View {
         if (!Float.isNaN(lo)) {
             label(canvas, "LO " + fmt(lo), bar.left + pad, labelY, Paint.Align.LEFT);
         }
+
+        // Draw histogram below the color bar, using palette colors
+        drawHistogram(canvas, canvasH, labelY + strip + pad);
+    }
+
+    /** Draws a histogram of temperature distribution using palette colors. */
+    private void drawHistogram(Canvas canvas, float canvasH, float top) {
+        if (enhanced == null || palette == null) return;
+        float strip = textPaint.getTextSize();
+        float barH = strip * 2;
+        if (top + barH + dp(2) > canvasH) return;
+
+        // Build histogram: 64 bins across 0-255 range
+        int bins = 64;
+        int[] hist = new int[bins];
+        for (int i = 0; i < enhanced.length; i++) {
+            int v = enhanced[i] & 0xFF;
+            int bin = v * bins / 256;
+            if (bin >= bins) bin = bins - 1;
+            hist[bin]++;
+        }
+        int maxCount = 0;
+        for (int c : hist) if (c > maxCount) maxCount = c;
+        if (maxCount == 0) return;
+
+        float binW = bar.width() / bins;
+        float scale = barH / maxCount;
+
+        // Draw bars using palette colors (same mapping as colorize)
+        for (int b = 0; b < bins; b++) {
+            int paletteIndex = b * 256 / bins + 128 / bins; // midpoint of bin range
+            int color = palette.argb[paletteIndex];
+            float h = hist[b] * scale;
+            float left = bar.left + b * binW;
+            float right = left + binW * 0.9f;
+            barPaint.setColor(color);
+            canvas.drawRect(left, top + barH - h, right, top + barH, barPaint);
+        }
+        barPaint.setColor(Color.WHITE); // reset
     }
 
     private void drawMarkers(Canvas canvas) {
@@ -262,8 +335,11 @@ public final class ThermalView extends View {
                     0xFF8D8D8D, "center " + fmt(frame.centerC));
         }
         if (frame.hasSpots) {
-            marker(canvas, frame.hotX, frame.hotY, Color.RED, fmt(frame.hotC));
-            marker(canvas, frame.coldX, frame.coldY, Color.WHITE, fmt(frame.coldC));
+            // Same extremes the colour bar labels, so marker and bar never disagree.
+            float hi = Float.isNaN(frame.tempMax) ? frame.hotC : frame.tempMax;
+            float lo = Float.isNaN(frame.tempMin) ? frame.coldC : frame.tempMin;
+            marker(canvas, frame.hotX, frame.hotY, Color.RED, fmt(hi));
+            marker(canvas, frame.coldX, frame.coldY, Color.WHITE, fmt(lo));
         }
         for (Marker m : markers) {
             marker(canvas, m.x, m.y, m.color,
@@ -272,7 +348,7 @@ public final class ThermalView extends View {
     }
 
     private void marker(Canvas canvas, int x, int y, int color, String text) {
-        int[] d = MinieFrame.rotateForward(x, y, rotation);
+        int[] d = transformMarker(x, y);
         float cell = dst.width() / MinieFrame.W;
         float px = dst.left + (d[0] + 0.5f) * cell;
         float py = dst.top + (d[1] + 0.5f) * cell;
@@ -280,7 +356,20 @@ public final class ThermalView extends View {
         linePaint.setColor(color);
         canvas.drawLine(px - arm, py, px + arm, py, linePaint);
         canvas.drawLine(px, py - arm, px, py + arm, linePaint);
-        if (text != null) label(canvas, text, px + arm, py - arm, Paint.Align.LEFT);
+        if (text != null) {
+            // Keep the label box inside the view so edge markers stay readable.
+            float pad = dp(2);
+            float w = textPaint.measureText(text);
+            float lx = Math.max(pad, Math.min(px + arm, canvas.getWidth() - w - pad));
+            float ly = Math.max(textPaint.getTextSize(),
+                    Math.min(py - arm, canvas.getHeight() - pad));
+            label(canvas, text, lx, ly, Paint.Align.LEFT);
+        }
+    }
+
+    /** Apply flip + rotation to marker coordinates, matching colorize(). */
+    private int[] transformMarker(int x, int y) {
+        return MinieFrame.toDisplay(x, y, rotation, flipH, flipV);
     }
 
     private void label(Canvas canvas, String text, float x, float y, Paint.Align align) {
@@ -302,6 +391,13 @@ public final class ThermalView extends View {
             return true;
         }
         if (event.getAction() != MotionEvent.ACTION_UP) return true;
+
+        // Check if tap is on the color bar (cycle palette)
+        if (bar != null && bar.contains(event.getX(), event.getY())) {
+            if (paletteCycleListener != null) paletteCycleListener.onPaletteCycle();
+            return true;
+        }
+
         int[] p = pixelAt(event.getX(), event.getY());
         if (p == null) return true;
         if (event.getEventTime() - downTime >= ViewConfiguration.getLongPressTimeout()
@@ -309,6 +405,7 @@ public final class ThermalView extends View {
             removeNearest(p[0], p[1]);
             return true;
         }
+        if (markers.size() >= MARKER_COLORS.length) markers.remove(0);
         markers.add(new Marker(p[0], p[1], MARKER_COLORS[markers.size() % MARKER_COLORS.length],
                 frame.tempAt(p[0], p[1])));
         invalidate();
@@ -322,7 +419,7 @@ public final class ThermalView extends View {
         int dx = (int) ((x - dst.left) / cell);
         int dy = (int) ((y - dst.top) / cell);
         if (dx < 0 || dx >= MinieFrame.W || dy < 0 || dy >= MinieFrame.H) return null;
-        return MinieFrame.unrotate(dx, dy, rotation);
+        return MinieFrame.fromDisplay(dx, dy, rotation, flipH, flipV);
     }
 
     private void removeNearest(int x, int y) {

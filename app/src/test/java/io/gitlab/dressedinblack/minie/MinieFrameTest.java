@@ -70,12 +70,63 @@ public class MinieFrameTest {
     }
 
     @Test
+    public void hotSpotOnLeftEdgeKeepsTelemetry() {
+        byte[] raw = synthetic();
+        put16(raw, TAIL + 3 * 2, 0);                  // hotX per-mille 0
+        put16(raw, (38 * 96 + 0) * 2, 5000);          // hot pixel on column 0
+        MinieFrame f = MinieFrame.decode(raw);
+        assertTrue(f.hasSpots);
+        assertEquals(0, f.hotX);
+        assertEquals(38, f.hotY);
+        assertEquals(10f, f.tempAt(0, 38), 1e-3);
+    }
+
+    @Test
     public void rotateAndUnrotateAreInverse() {
         for (int rot = 0; rot < 4; rot++) {
             int[] d = MinieFrame.rotateForward(10, 70, rot);
             assertArrayEquals(new int[]{10, 70}, MinieFrame.unrotate(d[0], d[1], rot));
         }
         assertArrayEquals(new int[]{25, 10}, MinieFrame.rotateForward(10, 70, 1));
+    }
+
+    /** Mirror of ThermalView.colorize(): where a displayed pixel reads from the source. */
+    private static int[] colorizeSource(int dx, int dy, int rot, boolean flipH, boolean flipV) {
+        int n = MinieFrame.W;
+        int fx = flipH ? n - 1 - dx : dx;
+        int fy = flipV ? n - 1 - dy : dy;
+        switch (rot) {
+            case 1: return new int[]{fy, n - 1 - fx};
+            case 2: return new int[]{n - 1 - fx, n - 1 - fy};
+            case 3: return new int[]{n - 1 - fy, fx};
+            default: return new int[]{fx, fy};
+        }
+    }
+
+    @Test
+    public void markerTransformMatchesColorizeForEveryRotationAndFlip() {
+        int n = MinieFrame.W;
+        for (int rot = 0; rot < 4; rot++) {
+            for (boolean flipH : new boolean[]{false, true}) {
+                for (boolean flipV : new boolean[]{false, true}) {
+                    int[][] displayOf = new int[n * n][];
+                    for (int dy = 0; dy < n; dy++) {
+                        for (int dx = 0; dx < n; dx++) {
+                            int[] s = colorizeSource(dx, dy, rot, flipH, flipV);
+                            displayOf[s[1] * n + s[0]] = new int[]{dx, dy};
+                        }
+                    }
+                    for (int x = 0; x < n; x++) {
+                        for (int y = 0; y < n; y++) {
+                            int[] shown = MinieFrame.toDisplay(x, y, rot, flipH, flipV);
+                            assertArrayEquals(displayOf[y * n + x], shown);
+                            assertArrayEquals(new int[]{x, y},
+                                    MinieFrame.fromDisplay(shown[0], shown[1], rot, flipH, flipV));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private interface ThrowingRunnable {
