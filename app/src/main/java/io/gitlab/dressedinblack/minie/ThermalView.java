@@ -31,13 +31,11 @@ public final class ThermalView extends View {
 
     private static final class Marker {
         final int x, y, color;
-        final float temp;
 
-        Marker(int x, int y, int color, float temp) {
+        Marker(int x, int y, int color) {
             this.x = x;
             this.y = y;
             this.color = color;
-            this.temp = temp;
         }
     }
 
@@ -65,11 +63,15 @@ public final class ThermalView extends View {
     private Palettes.Palette gradientPalette;
 
     private MinieFrame frame;
-    private Palettes.Palette palette;
-    private int rotation;
+    // Volatile: the pipeline thread snapshots these when colourising off-UI.
+    private volatile Palettes.Palette palette;
+    private volatile int rotation;
     private final List<Marker> markers = new ArrayList<>();
+    private int markerSeq;
     private boolean showCenter;
-    private boolean flipH, flipV;
+    private volatile boolean flipH, flipV;
+    private int[] hist;
+    private Radiometry.Settings radiometry;
     private OnPixelTap tapListener;
     private OnMarkerRemoved removeListener;
     private long downTime;
@@ -77,6 +79,7 @@ public final class ThermalView extends View {
 
     public ThermalView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        setContentDescription(context.getString(R.string.thermal_image));
         bitmapPaint.setFilterBitmap(false);
         bitmapPaint.setDither(false);
         linePaint.setStyle(Paint.Style.STROKE);
@@ -96,6 +99,15 @@ public final class ThermalView extends View {
 
     public void setOnMarkerRemoved(OnMarkerRemoved listener) {
         removeListener = listener;
+    }
+
+    public void setRadiometry(Radiometry.Settings settings) {
+        radiometry = settings;
+        invalidate();
+    }
+
+    private float temp(float tC) {
+        return radiometry == null ? tC : Radiometry.correct(tC, radiometry);
     }
 
     public void setShowCenter(boolean show) {
@@ -157,27 +169,70 @@ public final class ThermalView extends View {
             src = new Rect(0, 0, n, n);
         }
         enhanced = gray;
+        hist = histogramOf(gray);
+        // SR output is meant to be viewed smoothly; the native 96px grid stays crisp blocks.
+        bitmapPaint.setFilterBitmap(size > MinieFrame.W);
         if (palette != null) renderPixels();
         invalidate();
     }
 
     private void renderPixels() {
         if (palette == null || enhanced == null || bitmap == null) return;
-        colorize(pixels);
+        colorizeInto(enhanced, size, pixels);
         bitmap.setPixels(pixels, 0, size, 0, 0, size, size);
     }
 
-    private void colorize(int[] out) {
-        int[] argb = palette.argb;
-        byte[] g = enhanced;
-        int n = size;
+    /** Colourises one grey frame; safe off the UI thread (snapshots view state). */
+    int[] colorizeFrame(byte[] gray) {
+        int n = (int) Math.round(Math.sqrt(gray.length));
+        if (n < 1 || n * n != gray.length) {
+            throw new IllegalArgumentException("bad image size " + gray.length);
+        }
+        int[] out = new int[gray.length];
+        colorizeInto(gray, n, out);
+        return out;
+    }
+
+    /** Pipeline-thread result handed over on the UI thread. */
+    void setRendered(MinieFrame f, byte[] gray, int[] argbPixels, int[] histogram) {
+        int n = (int) Math.round(Math.sqrt(gray.length));
+        if (n != size) {
+            size = n;
+            bitmap = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            src = new Rect(0, 0, n, n);
+        }
+        frame = f;
+        enhanced = gray;
+        hist = histogram;
+        pixels = argbPixels;
+        bitmapPaint.setFilterBitmap(size > MinieFrame.W);
+        bitmap.setPixels(pixels, 0, size, 0, 0, size, size);
+        invalidate();
+    }
+
+    static int[] histogramOf(byte[] gray) {
+        int bins = 64;
+        int[] hist = new int[bins];
+        for (int i = 0; i < gray.length; i++) {
+            int bin = (gray[i] & 0xFF) * bins / 256;
+            hist[Math.min(bin, bins - 1)]++;
+        }
+        return hist;
+    }
+
+    private void colorizeInto(byte[] g, int n, int[] out) {
+        Palettes.Palette p = palette;
+        if (p == null) return;
+        boolean fh = flipH, fv = flipV;
+        int rot = rotation;
+        int[] argb = p.argb;
         for (int dy = 0; dy < n; dy++) {
             for (int dx = 0; dx < n; dx++) {
                 // Apply flip to source coordinates first
-                int fx = flipH ? n - 1 - dx : dx;
-                int fy = flipV ? n - 1 - dy : dy;
+                int fx = fh ? n - 1 - dx : dx;
+                int fy = fv ? n - 1 - dy : dy;
                 int sx, sy;
-                switch (rotation) {
+                switch (rot) {
                     case 1: sx = fy; sy = n - 1 - fx; break;
                     case 2: sx = n - 1 - fx; sy = n - 1 - fy; break;
                     case 3: sx = n - 1 - fy; sy = fx; break;
@@ -200,15 +255,18 @@ public final class ThermalView extends View {
             RectF savedDst = new RectF(dst);
             RectF savedBarDrawn = new RectF(barDrawn);
             float savedTextSize = textPaint.getTextSize();
-            dst.set(0, 0, outSize, outSize);
-            barDrawn.set(0, 0, 0, 0);
-            textPaint.setTextSize(text);
-            drawBar(c, b.getHeight());
-            drawMarkers(c);
-            textPaint.setTextSize(savedTextSize);
-            dst.set(savedDst);
-            barDrawn.set(savedBarDrawn);
-            barShader = null; // snapshot gradient was built for the snapshot's rect
+            try {
+                dst.set(0, 0, outSize, outSize);
+                barDrawn.set(0, 0, 0, 0);
+                textPaint.setTextSize(text);
+                drawBar(c, b.getHeight());
+                drawMarkers(c);
+            } finally {
+                textPaint.setTextSize(savedTextSize);
+                dst.set(savedDst);
+                barDrawn.set(savedBarDrawn);
+                barShader = null; // snapshot gradient was built for the snapshot's rect
+            }
         }
         return b;
     }
@@ -270,8 +328,8 @@ public final class ThermalView extends View {
 
         float pad = dp(2);
         float labelY = bar.bottom + strip + pad;
-        float hi = Float.isNaN(frame.tempMax) ? frame.hotC : frame.tempMax;
-        float lo = Float.isNaN(frame.tempMin) ? frame.coldC : frame.tempMin;
+        float hi = temp(Float.isNaN(frame.tempMax) ? frame.hotC : frame.tempMax);
+        float lo = temp(Float.isNaN(frame.tempMin) ? frame.coldC : frame.tempMin);
         if (!Float.isNaN(hi)) {
             label(canvas, "HI " + fmt(hi), bar.right - pad, labelY, Paint.Align.RIGHT);
         }
@@ -290,15 +348,11 @@ public final class ThermalView extends View {
         float barH = strip * 2;
         if (top + barH + dp(2) > canvasH) return;
 
-        // Build histogram: 64 bins across 0-255 range
+        // Histogram is built on the pipeline thread; fall back to computing it
+        // here only for frames that arrived without one.
         int bins = 64;
-        int[] hist = new int[bins];
-        for (int i = 0; i < enhanced.length; i++) {
-            int v = enhanced[i] & 0xFF;
-            int bin = v * bins / 256;
-            if (bin >= bins) bin = bins - 1;
-            hist[bin]++;
-        }
+        int[] hist = this.hist;
+        if (hist == null) hist = histogramOf(enhanced);
         int maxCount = 0;
         for (int c : hist) if (c > maxCount) maxCount = c;
         if (maxCount == 0) return;
@@ -322,18 +376,17 @@ public final class ThermalView extends View {
     private void drawMarkers(Canvas canvas) {
         if (showCenter && !Float.isNaN(frame.centerC)) {
             marker(canvas, MinieFrame.W / 2, MinieFrame.H / 2,
-                    0xFF8D8D8D, "center " + fmt(frame.centerC));
+                    0xFF8D8D8D, "center " + fmt(temp(frame.centerC)));
         }
         if (frame.hasSpots) {
-            // Same extremes the colour bar labels, so marker and bar never disagree.
-            float hi = Float.isNaN(frame.tempMax) ? frame.hotC : frame.tempMax;
-            float lo = Float.isNaN(frame.tempMin) ? frame.coldC : frame.tempMin;
-            marker(canvas, frame.hotX, frame.hotY, Color.RED, fmt(hi));
-            marker(canvas, frame.coldX, frame.coldY, Color.WHITE, fmt(lo));
+            // Firmware readings at the firmware spots. The fitted-map extremes
+            // can sit on other pixels and swing wildly while the camera moves.
+            marker(canvas, frame.hotX, frame.hotY, Color.RED, fmt(temp(frame.hotC)));
+            marker(canvas, frame.coldX, frame.coldY, Color.WHITE, fmt(temp(frame.coldC)));
         }
         for (Marker m : markers) {
-            marker(canvas, m.x, m.y, m.color,
-                    Float.isNaN(m.temp) ? null : fmt(m.temp));
+            float t = frame.tempAt(m.x, m.y);
+            marker(canvas, m.x, m.y, m.color, Float.isNaN(t) ? null : fmt(temp(t)));
         }
     }
 
@@ -372,6 +425,12 @@ public final class ThermalView extends View {
     }
 
     @Override
+    public boolean performClick() {
+        // Required by lint for custom views that override onTouchEvent.
+        return super.performClick();
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (frame == null) return true;
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
@@ -390,10 +449,10 @@ public final class ThermalView extends View {
             return true;
         }
         if (markers.size() >= MARKER_COLORS.length) markers.remove(0);
-        markers.add(new Marker(p[0], p[1], MARKER_COLORS[markers.size() % MARKER_COLORS.length],
-                frame.tempAt(p[0], p[1])));
+        markers.add(new Marker(p[0], p[1], MARKER_COLORS[markerSeq++ % MARKER_COLORS.length]));
         invalidate();
         if (tapListener != null) tapListener.onPixelTap(p[0], p[1]);
+        performClick();
         return true;
     }
 
