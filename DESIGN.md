@@ -44,10 +44,10 @@ no decorative surfaces. Screen density here is ~2.6x (1080x2220 device).
   Empty state: "Waiting for MiniE camera" plus the USB-C OTG hint.
 - Header: title `MiniE Viewer`; measurement line shows the tap readout when a
   marker is active, otherwise the scene mean; min/max stay on the colour bar.
-- Two control rows: actions (Palette, Freeze, Save, Rotate, Raw), then Enhance
-  (a menu with EMA, Sharp, SuperIR and CLAHE) and a separate Center button;
-  accent ink shows active state, and the status line is the only place that
-  spells out flags.
+- Two control rows of four: actions (Palette, Freeze, Save, Raw), then View
+  (rotate/flip), Enhance (a menu with EMA, Sharp, SuperIR and CLAHE), Center
+  and Measure (radiometry); active toggles carry a tonal fill and accent ink,
+  and the status line is the only place that spells out flags.
 - Footer: `palette · frames · fps · flags | tap to measure` in muted ink;
   `flags` are the active enhancement shortcuts, or `no OpenCV` when the native
   library failed to load.
@@ -60,9 +60,10 @@ no decorative surfaces. Screen density here is ~2.6x (1080x2220 device).
 - Required content: image; hot/cold/centre markers and rotating-colour tap
   markers with °C; colour bar HI/LO with temperatures; palette name; frame count;
   measured fps; firmware centre reading (on its marker; hot/cold on markers and
-  bar); enhancement flags; tap-to-measure hint; five action controls (Palette,
-  Freeze, Save, Rotate, Raw), one Enhance menu (EMA, Sharp, SR, CLAHE) and a
-  separate Center button; connection and error messages; frozen state.
+  bar); enhancement flags; tap-to-measure hint; eight controls in two rows of
+  four (Palette, Freeze, Save, Raw; View, Enhance, Center, Measure), with
+  Enhance (EMA, Sharp, SR, CLAHE) and Measure as menus; connection and error
+  messages; frozen state.
 - Left out on purpose: card containers, accent outlines, stat tiles, decorative
   badges, repeated subtitle under the title, promotional copy.
 
@@ -89,7 +90,7 @@ in that order; fills a 1080x2220 portrait screen with no scrolling.
   17.0:1, secondary 9.59:1, muted 5.73:1, accent 10.99:1 on `#101010`;
   Save's accentOn ink is 10.7:1 on accent; button ink 8.59:1 on raised.
   All pass 4.5:1; marker colours are non-text and match the v1 palette.
-- Target size (2.5.8): all seven visible controls are 48dp tall in two full-width
+- Target size (2.5.8): all eight visible controls are 48dp tall in two full-width
   shared rows (≥44pt); Enhance menu items use platform PopupMenu row height.
 - Reflow (1.4.10): single-column stack with a weight-1 square image and no
   scrolling; verified at the only supported portrait size (1080x2220).
