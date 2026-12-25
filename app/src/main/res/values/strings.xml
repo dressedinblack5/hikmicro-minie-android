@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_title">MiniE Viewer</string>
+    <string name="status_checking">Checking camera…</string>
+    <string name="status_camera_permission">Camera permission is required: Android 10+ blocks USB video devices without it.</string>
+    <string name="status_usb_permission_denied">USB permission denied. Replug the camera and retry.</string>
+    <string name="status_no_device">No device connected. Waiting for MiniE…</string>
+    <string name="status_no_camera">No MiniE camera found. Plug it in via USB-C OTG.</string>
+    <string name="status_requesting_usb">Requesting USB access…</string>
+    <string name="status_opening">Opening %1$s…</string>
+    <string name="status_bad_frame">Bad frame: %1$s</string>
+    <string name="btn_enhance">Enhance</string>
+    <string name="btn_view">View</string>
+    <string name="btn_raw">Raw</string>
+    <string name="btn_center">Center</string>
+    <string name="status_frozen">Frozen — tap a pixel to measure</string>
+    <string name="status_live">Live</string>
+    <string name="status_footer">%1$s%2$s | tap to measure</string>
+    <string name="thermal_image">Thermal image</string>
+</resources>
