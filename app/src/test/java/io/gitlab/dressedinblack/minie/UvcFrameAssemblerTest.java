@@ -55,6 +55,27 @@ public class UvcFrameAssemblerTest {
     }
 
     @Test
+    public void coalescedChunkKeepsCompletedFrameAndResyncs() {
+        UvcFrameAssembler a = assembler(16);
+        assertNull(a.feed(payload(2, 0, data(0, 8)), 10));
+        // One chunk: EOF tail of frame 1, then the next payload's header+data.
+        byte[] chunk = new byte[64];
+        chunk[0] = 2;
+        chunk[1] = 0x02;
+        System.arraycopy(data(8, 8), 0, chunk, 2, 8);
+        chunk[10] = 2;
+        chunk[11] = 0;
+        System.arraycopy(data(100, 8), 0, chunk, 12, 8);
+        assertArrayEquals(data(0, 16), a.feed(chunk, 20));
+        // The carried payload plus this EOF payload cannot align (no payload
+        // length in the stream), so it drops; the following frame parses clean.
+        assertNull(a.feed(payload(2, 0x02, data(108, 8)), 10));
+        assertNull(a.feed(payload(2, 0, data(200, 8)), 10));
+        assertArrayEquals(data(200, 16), a.feed(payload(2, 0x02, data(208, 8)), 10));
+        assertEquals(2, a.frames());
+    }
+
+    @Test
     public void shortFrameIsDroppedThenNextFrameAligns() {
         UvcFrameAssembler a = assembler(16);
         assertNull(a.feed(payload(2, 0, data(0, 4)), 6));
