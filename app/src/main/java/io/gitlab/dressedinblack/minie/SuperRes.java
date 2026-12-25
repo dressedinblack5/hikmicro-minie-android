@@ -33,11 +33,20 @@ final class SuperRes {
     private final Net net;
     private final Mat gray = new Mat(MinieFrame.H, MinieFrame.W, CvType.CV_8UC1);
     private final Mat input = new Mat(MinieFrame.H, MinieFrame.W, CvType.CV_32F);
+    /** Reused across frames; fully overwritten by flat.get before every read. */
+    private final float[] v;
+    private boolean loggedSize;
 
     private SuperRes(int scale, float bias, Net net) {
         this.scale = scale;
         this.bias = bias;
         this.net = net;
+        this.v = new float[scale * scale * MinieFrame.W * MinieFrame.H];
+    }
+
+    void close() {
+        gray.release();
+        input.release();
     }
 
     static SuperRes load(AssetManager assets, int scale) throws IOException {
@@ -61,20 +70,24 @@ final class SuperRes {
                 throw new IllegalStateException("unexpected SR output: " + out.total());
             }
             Mat flat = out.reshape(1, channels);
-            float[] v = new float[channels * plane];
             flat.get(0, 0, v);
 
             int size = MinieFrame.W * scale;
+            if (!loggedSize) {
+                Log.d(TAG, scale + "x output " + size + "x" + size + " from " + MinieFrame.W + "x" + MinieFrame.H);
+                loggedSize = true;
+            }
             byte[] dst = new byte[plane * channels];
-            for (int ch = 0; ch < channels; ch++) {
-                int dy = ch / scale, dx = ch % scale;
-                int base = ch * plane;
-                for (int y = 0; y < MinieFrame.H; y++) {
-                    int row = (y * scale + dy) * size + dx;
-                    for (int x = 0; x < MinieFrame.W; x++) {
-                        float value = (v[base + y * MinieFrame.W + x] + bias) * 255f;
-                        dst[row + x * scale] = (byte) Math.max(0, Math.min(255, Math.round(value)));
-                    }
+            // Depth-to-space as sub-pixel convolution: plane selected by the
+            // sub-pixel offset, no per-plane blending (that alternates sharp and
+            // averaged rows). Smoothing happens on the full image afterwards.
+            for (int Y = 0; Y < size; Y++) {
+                int y0 = Y / scale;
+                int chRow = (Y % scale) * scale;
+                for (int X = 0; X < size; X++) {
+                    int base = (chRow + X % scale) * plane;
+                    float value = (v[base + y0 * MinieFrame.W + X / scale] + bias) * 255f;
+                    dst[Y * size + X] = (byte) Math.max(0, Math.min(255, Math.round(value)));
                 }
             }
             flat.release();
