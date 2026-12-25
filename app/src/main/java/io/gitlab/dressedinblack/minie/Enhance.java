@@ -10,9 +10,12 @@ import org.opencv.core.Size;
 import org.opencv.imgproc.CLAHE;
 import org.opencv.imgproc.Imgproc;
 
+import java.util.Arrays;
+
 /**
  * Live display pipeline, mirroring thermal_viewer.py's _norm_display:
- * counts -> grey (auto min/max) -> EMA -> CLAHE -> unsharp -> SuperIR.
+ * counts -> grey (smoothed percentile stretch) -> EMA -> denoise -> CLAHE ->
+ * SuperIR -> unsharp (unsharp runs at 96px when SuperIR is off).
  *
  * <p>Raw mode skips every correction and returns the plain normalised frame.
  */
@@ -28,9 +31,14 @@ final class Enhance {
     private final Mat dst;
     private final CLAHE clahe;
 
-    private float[] ema;
-    private boolean emaSeeded;
+    private volatile float[] ema;
+    private volatile boolean emaSeeded;
+    private volatile float smLo, smHi;
+    private volatile boolean smSeeded;
+    private Mat srSrc, srBlur, srDst;
+    private int srSize;
     private SuperRes sr2, sr4;
+    private volatile boolean sr2Failed, sr4Failed, released;
 
     /** Defaults match the desktop app: smoothing off, sharpening on, SuperIR 2x. */
     volatile boolean smooth;
@@ -38,7 +46,7 @@ final class Enhance {
     volatile boolean sharp = true;
     volatile int scale = 2;
     volatile boolean raw;
-    private String srError;
+    private volatile String srError;
 
     Enhance(AssetManager assets) {
         this.assets = assets;
@@ -56,15 +64,29 @@ final class Enhance {
         clahe = ok ? Imgproc.createCLAHE(2.0, new Size(8, 8)) : null;
     }
 
-    /** The reader thread and UI toggles share these Mats and the EMA state. */
-    synchronized void reset() {
+    // Lock-free on purpose: UI toggles call this while a frame is processing;
+    // a dropped reset only leaves one stale EMA frame, never a blocked UI.
+    void reset() {
         ema = null;
         emaSeeded = false;
+        smSeeded = false;
         srError = null;
+        sr2Failed = sr4Failed = false;
     }
 
-    synchronized String srError() {
+    String srError() {
         return srError;
+    }
+
+    /** Releases the native Mats and nets; call after the pipeline stops. */
+    synchronized void close() {
+        released = true;
+        if (src != null) src.release();
+        if (blur != null) blur.release();
+        if (dst != null) dst.release();
+        if (sr2 != null) { sr2.close(); sr2 = null; }
+        if (sr4 != null) { sr4.close(); sr4 = null; }
+        if (srSrc != null) { srSrc.release(); srBlur.release(); srDst.release(); }
     }
 
     /** False when OpenCV could not load; only the pure-Java stages still work. */
@@ -73,32 +95,83 @@ final class Enhance {
     }
 
     synchronized byte[] process(MinieFrame f) {
-        byte[] g = gray(f);
-        if (raw) return g;
+        if (released || raw) return gray(f);
+        byte[] g = stretchSmoothed(f);
         if (smooth) g = ema(g);
+        // Denoise first: CLAHE/SuperIR amplify sensor noise into fake detail.
+        if (cv && (claheOn || scale > 1)) g = denoise(g);
         if (claheOn && cv) g = applyClahe(g);
-        if (sharp && cv) g = unsharp(g);
-        if (scale > 1 && cv) g = upscale(g);
-        return g;
-    }
-
-    /** cv2.normalize(MINMAX) equivalent: the same mapping the view always used. */
-    static byte[] gray(MinieFrame f) {
-        byte[] g = new byte[MinieFrame.COUNTS];
-        int span = Math.max(1, f.max - f.min);
-        for (int i = 0; i < g.length; i++) {
-            int v = (f.counts[i] - f.min) * 255 / span;
-            g[i] = (byte) Math.max(0, Math.min(255, v));
+        // One Sharp stage, at the resolution that matters: before SR when it is off,
+        // on the upscaled image when it is on (sharpening 96px first is diluted by SR).
+        if (scale > 1 && cv) {
+            g = upscale(g);
+            if (sharp) g = unsharpSr(g);
+        } else if (sharp && cv) {
+            g = unsharp(g);
         }
         return g;
     }
 
+    /** Percentile stretch (1st/99th of the counts), then rounding instead of truncation. */
+    static byte[] gray(MinieFrame f) {
+        int[] sorted = f.counts.clone();
+        Arrays.sort(sorted);
+        return stretch(f, percentile(sorted, 0.01f), percentile(sorted, 0.99f));
+    }
+
+    static byte[] stretch(MinieFrame f, int lo, int hi) {
+        byte[] g = new byte[MinieFrame.COUNTS];
+        int span = hi - lo;
+        if (span <= 0) {
+            return g;
+        }
+        for (int i = 0; i < g.length; i++) {
+            float v = (f.counts[i] - lo) * 255f / span;
+            int r = (int) Math.round(v);
+            g[i] = (byte) Math.max(0, Math.min(255, r));
+        }
+        return g;
+    }
+
+    // Instantaneous percentiles pump brightness as the scene moves; expand the
+    // range at once (fast attack) but shrink it slowly (release) to steady it.
+    private byte[] stretchSmoothed(MinieFrame f) {
+        int[] sorted = f.counts.clone();
+        Arrays.sort(sorted);
+        float lo = percentile(sorted, 0.01f);
+        float hi = percentile(sorted, 0.99f);
+        if (!smSeeded) {
+            smLo = lo;
+            smHi = hi;
+            smSeeded = true;
+        } else {
+            smLo = lo < smLo ? lo : smLo * 0.85f + lo * 0.15f;
+            smHi = hi > smHi ? hi : smHi * 0.85f + hi * 0.15f;
+        }
+        return stretch(f, Math.round(smLo), Math.round(smHi));
+    }
+
+    private byte[] denoise(byte[] g) {
+        src.put(0, 0, g);
+        Imgproc.bilateralFilter(src, blur, 5, 25, 5);
+        byte[] out = new byte[g.length];
+        blur.get(0, 0, out);
+        return out;
+    }
+
+    private static int percentile(int[] sorted, float q) {
+        int idx = (int) Math.floor(q * (sorted.length - 1));
+        return sorted[Math.max(0, Math.min(sorted.length - 1, idx))];
+    }
+
     private byte[] ema(byte[] g) {
-        if (ema == null) ema = new float[g.length];
+        float[] e = ema;
+        if (e == null) { e = new float[g.length]; ema = e; }
+        boolean seeded = emaSeeded;
         byte[] out = new byte[g.length];
         for (int i = 0; i < g.length; i++) {
-            ema[i] = emaSeeded ? ema[i] * (1f - ALPHA) + (g[i] & 0xFF) * ALPHA : (g[i] & 0xFF);
-            out[i] = (byte) Math.min(255, Math.round(ema[i]));
+            e[i] = seeded ? e[i] * (1f - ALPHA) + (g[i] & 0xFF) * ALPHA : (g[i] & 0xFF);
+            out[i] = (byte) Math.min(255, Math.round(e[i]));
         }
         emaSeeded = true;
         return out;
@@ -109,6 +182,28 @@ final class Enhance {
         clahe.apply(src, dst);
         byte[] out = new byte[g.length];
         dst.get(0, 0, out);
+        return out;
+    }
+
+    /** Mild unsharp at SR resolution; the 96px Mats cannot be reused there. */
+    private byte[] unsharpSr(byte[] g) {
+        int size = (int) Math.round(Math.sqrt(g.length));
+        if (size != srSize) {
+            if (srSrc != null) {
+                srSrc.release();
+                srBlur.release();
+                srDst.release();
+            }
+            srSrc = new Mat(size, size, CvType.CV_8UC1);
+            srBlur = new Mat(size, size, CvType.CV_8UC1);
+            srDst = new Mat(size, size, CvType.CV_8UC1);
+            srSize = size;
+        }
+        srSrc.put(0, 0, g);
+        Imgproc.GaussianBlur(srSrc, srBlur, new Size(0, 0), 1.0);
+        Core.addWeighted(srSrc, 1.4, srBlur, -0.4, 0, srDst);
+        byte[] out = new byte[g.length];
+        srDst.get(0, 0, out);
         return out;
     }
 
@@ -126,15 +221,19 @@ final class Enhance {
         try {
             SuperRes net;
             if (scale == 4) {
+                if (sr4Failed) return g;
                 if (sr4 == null) sr4 = SuperRes.load(assets, 4);
                 net = sr4;
             } else {
+                if (sr2Failed) return g;
                 if (sr2 == null) sr2 = SuperRes.load(assets, 2);
                 net = sr2;
             }
             srError = null;
             return net.upscale(g);
         } catch (Exception e) {
+            // Cache the failure: without this, every frame retries the load.
+            if (scale == 4) sr4Failed = true; else sr2Failed = true;
             if (srError == null) Log.w(TAG, "SuperIR unavailable: " + e);
             srError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             return g;
