@@ -6,6 +6,7 @@ import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.os.Looper;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -63,7 +64,7 @@ public final class UvcBulk implements Runnable {
     private final UsbDevice device;
     private final Listener listener;
 
-    private UsbDeviceConnection connection;
+    private volatile UsbDeviceConnection connection;
     private UsbInterface iface;
     private UsbEndpoint endpoint;
     private Mode mode;
@@ -89,7 +90,7 @@ public final class UvcBulk implements Runnable {
             return false;
         }
         if (connection == null) {
-            listener.onError("Cannot open USB device");
+            notifyError("Cannot open USB device");
             return false;
         }
 
@@ -98,27 +99,27 @@ public final class UvcBulk implements Runnable {
         List<Mode> modes = parseModes(raw);
         for (Mode m : modes) Log.d(TAG, "mode " + m);
         if (modes.isEmpty()) {
-            listener.onError("No uncompressed UVC frame descriptors found");
+            notifyError("No uncompressed UVC frame descriptors found");
             close();
             return false;
         }
         Mode pick = choose(modes);
         if (pick == null) {
-            listener.onError("No 96x176 UVC mode on this camera");
+            notifyError("No 96x176 UVC mode on this camera");
             close();
             return false;
         }
 
         iface = findStreamingInterface(pick.ifNum);
         if (iface == null) {
-            listener.onError("No bulk UVC streaming endpoint on interface " + pick.ifNum
+            notifyError("No bulk UVC streaming endpoint on interface " + pick.ifNum
                     + " (device may be isochronous)");
             close();
             return false;
         }
         endpoint = bulkIn(iface);
         if (!connection.claimInterface(iface, true)) {
-            listener.onError("Cannot claim UVC streaming interface");
+            notifyError("Cannot claim UVC streaming interface");
             close();
             return false;
         }
@@ -127,7 +128,7 @@ public final class UvcBulk implements Runnable {
             return false;
         }
         if (!connection.setInterface(iface)) {
-            listener.onError("Cannot select UVC streaming alt setting "
+            notifyError("Cannot select UVC streaming alt setting "
                     + iface.getAlternateSetting());
             close();
             return false;
@@ -145,7 +146,7 @@ public final class UvcBulk implements Runnable {
             return false;
         }
         mode = pick;
-        listener.onStatus("Streaming " + pick.describe());
+        notifyStatus("Streaming " + pick.describe());
         return true;
     }
 
@@ -186,7 +187,7 @@ public final class UvcBulk implements Runnable {
             r = setProbe(m, interval);
         }
         if (r < 0) {
-            listener.onError("UVC SET_CUR probe failed (" + r + ")");
+            notifyError("UVC SET_CUR probe failed (" + r + ")");
             return false;
         }
 
@@ -200,7 +201,7 @@ public final class UvcBulk implements Runnable {
         byte[] commit = got >= 26 ? Arrays.copyOf(resp, got) : fallback;
         int c = connection.controlTransfer(0x21, 0x01, 0x0200, m.ifNum, commit, commit.length, 1000);
         if (c < 0) {
-            listener.onError("UVC COMMIT failed (" + c + ")");
+            notifyError("UVC COMMIT failed (" + c + ")");
             return false;
         }
 
@@ -223,6 +224,18 @@ public final class UvcBulk implements Runnable {
         int r = connection.controlTransfer(0x21, 0x01, 0x0100, m.ifNum, ctrl, 26, 1000);
         if (r < 0) r = connection.controlTransfer(0x21, 0x01, 0x0100, m.ifNum, ctrl, 34, 1000);
         return r;
+    }
+
+    /** Read-only XU diagnostics. Blocks: call from a worker thread while streaming. */
+    public String readXuiInfo() {
+        UsbDeviceConnection c = connection;
+        if (c == null) return "Camera is not connected";
+        try {
+            return XuiReadback.read((requestType, request, value, index, data, length) ->
+                    c.controlTransfer(requestType, request, value, index, data, length, 1000));
+        } catch (RuntimeException e) {
+            return "XU read failed: " + e;
+        }
     }
 
     public void start() {
@@ -255,7 +268,7 @@ public final class UvcBulk implements Runnable {
                 if (reads++ < 10) Log.d(TAG, "read n=" + n);
                 if (n < 0) {
                     if (System.currentTimeMillis() - lastRead > 5000) {
-                        listener.onError("USB reads failing for 5 s, stopping");
+                        notifyError("USB reads failing for 5 s, stopping");
                         break;
                     }
                     sleep(5);
@@ -267,7 +280,7 @@ public final class UvcBulk implements Runnable {
                     if (assembler.frames() % 25 == 0) {
                         Log.d(TAG, "frame " + assembler.frames());
                     }
-                    listener.onFrame(frame);
+                    notifyFrame(frame);
                 }
             }
         } finally {
@@ -277,10 +290,22 @@ public final class UvcBulk implements Runnable {
         }
     }
 
+    // A replaced stream must not deliver callbacks into its successor's UI.
+    private void notifyStatus(String message) { if (!closed) listener.onStatus(message); }
+    private void notifyError(String message) { if (!closed) listener.onError(message); }
+    private void notifyFrame(byte[] frame) { if (!closed) listener.onFrame(frame); }
+
     public void close() {
-        // Set the flag before taking the lock so an in-flight open() can abort
-        // instead of finishing after the app has released the camera.
+        // Suppress callbacks first, even when close is called from the UI thread.
         closed = true;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            new Thread(this::finishClose, "uvc-close").start();
+            return;
+        }
+        finishClose();
+    }
+
+    private void finishClose() {
         Thread t;
         synchronized (this) {
             running = false;
@@ -295,13 +320,13 @@ public final class UvcBulk implements Runnable {
                 Thread.currentThread().interrupt();
             }
         }
-        if (t != null && t.isAlive()) {
+        if (t == null || !t.isAlive()) {
+            closeConnection();
+        } else {
             // Never close a descriptor the reader may still be using: it closes
             // it in its own finally once the in-flight transfer returns.
             Log.w(TAG, "reader still alive, leaving the close to it");
-            return;
         }
-        closeConnection();
     }
 
     private synchronized void closeConnection() {
