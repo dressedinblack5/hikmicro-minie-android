@@ -47,11 +47,11 @@ public class MinieFrameTest {
     @Test
     public void fitsTemperatureMapThroughHotAndCold() {
         MinieFrame f = MinieFrame.decode(synthetic());
-        // counts*0.01 + (10 - 0.01*5000) => 3000 -> -10
-        assertEquals(-10f, f.tempAt(0, 0), 1e-3);
+        // counts*0.01 + (10 - 0.01*5000) => 3000 -> -10, clamped to the cold spot's 0
+        assertEquals(0f, f.tempAt(0, 0), 1e-3);
         assertEquals(10f, f.tempAt(19, 38), 1e-3);
         assertEquals(0f, f.tempAt(76, 19), 1e-3);
-        assertEquals(-10f, f.tempMin, 1e-3);
+        assertEquals(0f, f.tempMin, 1e-3);
         assertEquals(10f, f.tempMax, 1e-3);
     }
 
@@ -67,6 +67,32 @@ public class MinieFrameTest {
         assertFalse(f.hasSpots);
         assertNull(f.tempC);
         assertTrue(Float.isNaN(f.tempAt(5, 5)));
+    }
+
+    @Test
+    public void invertedSpotCountsDropMapButKeepSpots() {
+        byte[] raw = synthetic();
+        put16(raw, (38 * 96 + 19) * 2, 3000);  // hot spot now reads colder than cold spot
+        put16(raw, (19 * 96 + 76) * 2, 6000);
+        MinieFrame f = MinieFrame.decode(raw);
+        assertTrue(f.hasSpots);
+        assertEquals(10f, f.hotC, 1e-3);
+        assertEquals(0f, f.coldC, 1e-3);
+        assertNull(f.tempC);
+        assertTrue(Float.isNaN(f.tempMin));
+        assertTrue(Float.isNaN(f.tempMax));
+    }
+
+    @Test
+    public void tempsAreClampedToFirmwareExtremes() {
+        byte[] raw = synthetic();
+        put16(raw, 0, 9000);                    // hotter count than the hot spot
+        put16(raw, (95 * 96 + 95) * 2, 1000);   // colder count than the cold spot
+        MinieFrame f = MinieFrame.decode(raw);
+        assertEquals(10f, f.tempAt(0, 0), 1e-3);       // hotC, not the extrapolated 50
+        assertEquals(0f, f.tempAt(95, 95), 1e-3);      // coldC, not the extrapolated -30
+        assertEquals(0f, f.tempMin, 1e-3);
+        assertEquals(10f, f.tempMax, 1e-3);
     }
 
     @Test

@@ -81,16 +81,25 @@ public final class MinieFrame {
         centerC = t[9] / 64f - 50f;
 
         int rh = counts[hotY * W + hotX], rc = counts[coldY * W + coldX];
-        if (rh == rc) {
+        // While the camera moves, the firmware spots can lag the count plane by
+        // a frame: the spot counts then order against the spot temps (or nearly
+        // tie), and the fitted slope explodes or flips, hallucinating temps far
+        // outside the measured hot/cold range. Keep the firmware spots, drop
+        // only the fitted map in that case.
+        boolean ordered = rh != rc && (hotC - coldC) * (rh - rc) > 0;
+        if (!ordered) {
             tempC = null;
             tempMin = tempMax = Float.NaN;
         } else {
             float slope = (hotC - coldC) / (rh - rc);
+            float tLo = Math.min(hotC, coldC), tHi = Math.max(hotC, coldC);
             tempC = new float[COUNTS];
             float offset = hotC - slope * rh;
             float tMin = Float.MAX_VALUE, tMax = -Float.MAX_VALUE;
             for (int i = 0; i < COUNTS; i++) {
-                float v = counts[i] * slope + offset;
+                // No pixel can exceed the firmware frame extremes; clamp the
+                // extrapolation instead of inventing hotter/colder readings.
+                float v = Math.max(tLo, Math.min(tHi, counts[i] * slope + offset));
                 tempC[i] = v;
                 if (v < tMin) tMin = v;
                 if (v > tMax) tMax = v;
