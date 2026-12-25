@@ -2,12 +2,14 @@ package io.gitlab.dressedinblack.minie;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -19,6 +21,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
@@ -28,14 +32,19 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -57,7 +66,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private String tapText;
     private Palettes palettes;
     private Enhance enhance;
-    private Button enhanceButton, centerButton, rawButton, saveButton, imageButton;
+    private Button enhanceButton, centerButton, rawButton, saveButton, imageButton, measureButton;
     private int paletteIndex;
     private int rotation;
     private volatile boolean frozen;
@@ -67,11 +76,16 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private long fpsSince;
     private int fpsCount;
     private volatile float fps;
+    private long shownSince;
+    private int shownCount;
+    private volatile float shownFps;
     private volatile UvcBulk uvc;
     private BroadcastReceiver usbReceiver;
     private final AtomicReference<MinieFrame> pending = new AtomicReference<>();
     private final AtomicBoolean enhancing = new AtomicBoolean();
     private ExecutorService pipeline;
+    private SharedPreferences prefs;
+    private Radiometry.Settings radiometry;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,17 +93,20 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         palettes = new Palettes(this);
         enhance = new Enhance(getAssets());
+        prefs = getSharedPreferences("radiometry", MODE_PRIVATE);
+        radiometry = loadRadiometry();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF101010);
 
         TextView header = new TextView(this);
-        header.setText("MiniE Viewer");
+        header.setText(getString(R.string.app_title));
         header.setTextColor(0xFFF2F2F2);
         header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         header.setTypeface(null, Typeface.BOLD);
         header.setPadding(dp(16), dp(12), dp(16), dp(4));
+        ViewCompat.setAccessibilityHeading(header, true);
         root.addView(header);
 
         view = new ThermalView(this, null);
@@ -98,7 +115,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         view.setOnPixelTap((x, y) -> {
             MinieFrame f = view.frame();
             if (f != null) {
-                float t = f.tempAt(x, y);
+                float t = Radiometry.correct(f.tempAt(x, y), radiometry);
                 tapText = Float.isNaN(t) ? "tap " + px(x, y) + " · no telemetry"
                         : "tap " + px(x, y) + " " + ThermalView.fmt(t);
                 measurements.setText(measureText());
@@ -117,12 +134,15 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
         row.setPadding(dp(12), dp(4), dp(12), dp(4));
-        row.addView(button("Palette", false, v -> cyclePalette()));
+        Button paletteButton = button("Palette", false, v -> cyclePalette());
+        paletteButton.setOnLongClickListener(v -> {
+            showPaletteMenu(paletteButton);
+            return true;
+        });
+        row.addView(paletteButton);
         row.addView(button("Freeze", false, v -> toggleFreeze()));
         saveButton = button("Save", true, v -> savePng());
         row.addView(saveButton);
-        imageButton = button("View", false, v -> showImageMenu());
-        row.addView(imageButton);
         rawButton = button("Raw", false, v -> {
             enhance.raw = !enhance.raw;
             reprocess();
@@ -132,6 +152,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         LinearLayout row2 = new LinearLayout(this);
         row2.setGravity(Gravity.CENTER);
         row2.setPadding(dp(12), dp(0), dp(12), dp(4));
+        imageButton = button("View", false, v -> showImageMenu());
+        row2.addView(imageButton);
         enhanceButton = button("Enhance", false, v -> showEnhanceMenu());
         row2.addView(enhanceButton);
         centerButton = button("Center", false, v -> {
@@ -140,27 +162,39 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             updateButtons();
         });
         row2.addView(centerButton);
+        measureButton = button("Measure", false, v -> showMeasureMenu());
+        row2.addView(measureButton);
 
         measurements = new TextView(this);
-        measurements.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        measurements.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         measurements.setTextColor(0xFFF2F2F2);
         measurements.setLines(2);
+        measurements.setEllipsize(TextUtils.TruncateAt.END);
         measurements.setPadding(dp(16), dp(8), dp(16), dp(2));
         measurements.setFontFeatureSettings("tnum");
 
         status = new TextView(this);
-        status.setText("Checking camera...");
+        status.setText(getString(R.string.status_checking));
+        // One line, always: a wrapped status steals height from the weighted
+        // image above it and visibly shoves the picture up as flags come/go.
+        status.setSingleLine(true);
+        status.setEllipsize(TextUtils.TruncateAt.END);
         status.setTextColor(0xFF8D8D8D);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         status.setPadding(dp(16), dp(2), dp(16), dp(12));
         status.setFontFeatureSettings("tnum");
 
         root.addView(view);
+        root.addView(measurements);
         root.addView(row);
         root.addView(row2);
-        root.addView(measurements);
         root.addView(status);
         setContentView(root);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
         if (savedInstanceState != null) {
             paletteIndex = savedInstanceState.getInt("palette", 0);
             rotation = savedInstanceState.getInt("rotation", 0);
@@ -174,6 +208,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             view.setFlipV(savedInstanceState.getBoolean("flipV", false));
         }
         pipeline = Executors.newSingleThreadExecutor(r -> new Thread(r, "minie-enhance"));
+        view.setRadiometry(radiometry);
         view.setPalette(palettes.get(paletteIndex));
         view.setRotation(rotation);
         view.setShowCenter(showCenter);
@@ -190,7 +225,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private Button button(String text, boolean primary, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b.setAllCaps(false);
         b.setTypeface(null, Typeface.BOLD);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
@@ -199,10 +234,11 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(8));
         int base = primary ? 0xFFFFB74D : 0xFF1C1C1C;
-        int pressed = primary ? 0xFFE0A040 : 0xFF2B2B2B;
+        int highlighted = primary ? 0xFFE0A040 : 0xFF2B2B2B;
         background.setColor(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_pressed}, new int[]{}},
-                new int[]{pressed, base}));
+                new int[][]{new int[]{android.R.attr.state_pressed},
+                        new int[]{android.R.attr.state_focused}, new int[]{}},
+                new int[]{highlighted, highlighted, base}));
         b.setBackground(background);
         b.setTextColor(ColorStateList.valueOf(primary ? 0xFF1A1208 : 0xFFF2F2F2));
         b.setOnClickListener(l);
@@ -216,7 +252,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
             connect();
         } else {
-            status.setText("Camera permission is required: Android 10+ blocks USB video devices without it.");
+            status.setText(getString(R.string.status_camera_permission));
         }
     }
 
@@ -234,7 +270,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                     if (granted && device != null) {
                         startStream(device);
                     } else {
-                        status.setText("USB permission denied. Replug the camera and retry.");
+                        status.setText(getString(R.string.status_usb_permission_denied));
                     }
                     return;
                 }
@@ -247,7 +283,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                 if (device == null || !isCamera(device)) return;
                 if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                     stopStream();
-                    status.setText("No device connected. Waiting for MiniE...");
+                    status.setText(getString(R.string.status_no_device));
                 } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)
                         && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                     connect();
@@ -257,7 +293,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        registerReceiver(usbReceiver, filter, null, null, Context.RECEIVER_NOT_EXPORTED);
+        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
     private void unregisterUsbReceiver() {
@@ -270,7 +306,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         UsbManager manager = (UsbManager) getSystemService(Context.USB_SERVICE);
         UsbDevice device = findCamera(manager);
         if (device == null) {
-            status.setText("No MiniE camera found. Plug it in via USB-C OTG.");
+            status.setText(getString(R.string.status_no_camera));
             return;
         }
         if (manager.hasPermission(device)) {
@@ -280,7 +316,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
         PendingIntent pi = PendingIntent.getBroadcast(this, 0,
                 new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()), flags);
-        status.setText("Requesting USB access...");
+        status.setText(getString(R.string.status_requesting_usb));
         manager.requestPermission(device, pi);
     }
 
@@ -306,7 +342,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         UsbManager manager = (UsbManager) getSystemService(Context.USB_SERVICE);
         UvcBulk bulk = new UvcBulk(manager, device, this);
         uvc = bulk;
-        status.setText("Opening " + device.getProductName() + "...");
+        status.setText(getString(R.string.status_opening, device.getProductName()));
         new Thread(() -> {
             if (!bulk.open()) {
                 if (uvc == bulk) uvc = null;
@@ -320,13 +356,17 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         UvcBulk old = uvc;
         uvc = null;
         pending.set(null);
+        shownFps = 0;
+        shownSince = 0;
+        shownCount = 0;
         if (old != null) old.close();
     }
 
     @Override
     public void onStatus(String message) {
+        UvcBulk src = uvc;
         runOnUiThread(() -> {
-            if (uvc != null) status.setText(message);
+            if (src != null && uvc == src) status.setText(message);
         });
     }
 
@@ -339,7 +379,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         } catch (IllegalArgumentException e) {
             if (++badFrames % 50 == 1) {
                 runOnUiThread(() -> {
-                    if (uvc != null) status.setText("Bad frame: " + e.getMessage());
+                    if (uvc != null) status.setText(getString(R.string.status_bad_frame, e.getMessage()));
                 });
             }
             return;
@@ -382,8 +422,13 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                 continue;
             }
             byte[] enhanced;
+            int[] pixels;
+            int[] histogram;
             try {
                 enhanced = enhance.process(f);
+                // Colourise + histogram here, not on the UI thread.
+                pixels = view.colorizeFrame(enhanced);
+                histogram = ThermalView.histogramOf(enhanced);
             } catch (RuntimeException e) {
                 Log.e(TAG, "enhance failed", e);
                 continue;
@@ -392,8 +437,15 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             runOnUiThread(() -> {
                 // A frozen view holds its own frame and has no stream (onPause closed it).
                 if (uvc == null && !frozen) return;
-                view.setFrame(f);
-                view.setEnhanced(enhanced);
+                view.setRendered(f, enhanced, pixels, histogram);
+                long now = System.currentTimeMillis();
+                if (shownSince == 0) shownSince = now;
+                shownCount++;
+                if (now - shownSince >= 1000) {
+                    shownFps = shownCount * 1000f / (now - shownSince);
+                    shownCount = 0;
+                    shownSince = now;
+                }
                 if (shot % 5 == 0) {
                     measurements.setText(measureText());
                     updateStatus(f);
@@ -404,16 +456,19 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
 
     @Override
     public void onError(String message) {
+        UvcBulk src = uvc;
         runOnUiThread(() -> {
-            if (uvc == null) return;
+            if (src == null || uvc != src) return;
             stopStream();
             status.setText(message);
         });
     }
 
     private String statusText(MinieFrame f) {
-        return palettes.get(paletteIndex).name + " · " + frames + "f · "
-                + (fps > 0 ? String.format(Locale.ROOT, "%.1f", fps) : "--") + "fps";
+        // read/display fps: the reader can run at 25 while SR throttles what renders.
+        String rate = fps > 0 ? String.format(Locale.ROOT, "%.1f", fps) : "--";
+        if (shownFps > 0) rate += "/" + String.format(Locale.ROOT, "%.1f", shownFps);
+        return palettes.get(paletteIndex).name + " · " + frames + "f · " + rate + "fps";
     }
 
     private String measureText() {
@@ -430,13 +485,15 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         float tempMax = f.hotC;
         if (!Float.isNaN(f.tempMin)) tempMin = f.tempMin;
         if (!Float.isNaN(f.tempMax)) tempMax = f.tempMax;
+        tempMin = Radiometry.correct(tempMin, radiometry);
+        tempMax = Radiometry.correct(tempMax, radiometry);
         float tMean = tempMin + (mean / 255f) * (tempMax - tempMin);
 
         return String.format(Locale.US, "mean %.1f°C", tMean);
     }
 
     private void updateStatus(MinieFrame f) {
-        if (!frozen) status.setText(statusText(f) + flags() + " | tap to measure");
+        if (!frozen) status.setText(getString(R.string.status_footer, statusText(f), flags()));
     }
 
     private String flags() {
@@ -457,15 +514,36 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private void updateButtons() {
-        enhanceButton.setText("Enhance");
-        enhanceButton.setTextColor(toggleColor(enhance.smooth || enhance.claheOn
-                || enhance.sharp || enhance.scale > 1));
-        imageButton.setText("View");
-        imageButton.setTextColor(toggleColor(rotation != 0 || view.getFlipH() || view.getFlipV()));
-        rawButton.setText("Raw");
+        boolean enhanceOn = enhance.smooth || enhance.claheOn || enhance.sharp || enhance.scale > 1;
+        enhanceButton.setText(getString(R.string.btn_enhance));
+        enhanceButton.setTextColor(toggleColor(enhanceOn));
+        enhanceButton.setBackground(toggleBg(enhanceOn));
+        boolean imageOn = rotation != 0 || view.getFlipH() || view.getFlipV();
+        imageButton.setText(getString(R.string.btn_view));
+        imageButton.setTextColor(toggleColor(imageOn));
+        imageButton.setBackground(toggleBg(imageOn));
+        rawButton.setText(getString(R.string.btn_raw));
         rawButton.setTextColor(toggleColor(enhance.raw));
-        centerButton.setText("Center");
+        rawButton.setBackground(toggleBg(enhance.raw));
+        ViewCompat.setStateDescription(rawButton, enhance.raw ? "On" : "Off");
+        centerButton.setText(getString(R.string.btn_center));
         centerButton.setTextColor(toggleColor(showCenter));
+        centerButton.setBackground(toggleBg(showCenter));
+        ViewCompat.setStateDescription(centerButton, showCenter ? "On" : "Off");
+        measureButton.setTextColor(toggleColor(radiometry.enabled));
+        measureButton.setBackground(toggleBg(radiometry.enabled));
+    }
+
+    private GradientDrawable toggleBg(boolean active) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        int base = active ? 0xFF4A3418 : 0xFF1C1C1C;
+        int hi = active ? 0xFF5C431F : 0xFF2B2B2B;
+        bg.setColor(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_pressed},
+                        new int[]{android.R.attr.state_focused}, new int[]{}},
+                new int[]{hi, hi, base}));
+        return bg;
     }
 
     private void showEnhanceMenu() {
@@ -503,12 +581,158 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         popup.show();
     }
 
+    private void showMeasureMenu() {
+        PopupMenu popup = new PopupMenu(new ContextThemeWrapper(this, R.style.MiniEPopup), measureButton);
+        Menu menu = popup.getMenu();
+        menu.add(0, 1, 0, "Correction: " + (radiometry.enabled ? "on" : "off"));
+        menu.add(0, 2, 1, "Emissivity: " + String.format(Locale.US, "%.2f", radiometry.emissivity));
+        menu.add(0, 3, 2, "Reflected: " + String.format(Locale.US, "%.1f\u00b0C", radiometry.reflectedC));
+        menu.add(0, 4, 3, "Distance: " + String.format(Locale.US, "%.1f m", radiometry.distanceM));
+        menu.add(0, 5, 4, "Humidity: " + Math.round(radiometry.humidity * 100) + "%");
+        menu.add(0, 6, 5, "Offset: " + String.format(Locale.US, "%+.1f\u00b0C", radiometry.offsetC));
+        menu.add(0, 7, 6, "Export CSV");
+        popup.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 1:
+                    radiometry.enabled = !radiometry.enabled;
+                    onRadiometryChanged();
+                    break;
+                case 2:
+                    emissivityDialog();
+                    break;
+                case 3:
+                    numberDialog("Reflected temperature (\u00b0C)", radiometry.reflectedC, -40f, 200f,
+                            v -> { radiometry.reflectedC = v; onRadiometryChanged(); });
+                    break;
+                case 4:
+                    numberDialog("Distance (m)", radiometry.distanceM, 0f, 100f,
+                            v -> { radiometry.distanceM = v; onRadiometryChanged(); });
+                    break;
+                case 5:
+                    numberDialog("Humidity (0-100 %)", radiometry.humidity * 100f, 0f, 100f,
+                            v -> { radiometry.humidity = v / 100f; onRadiometryChanged(); });
+                    break;
+                case 6:
+                    calibrateDialog();
+                    break;
+                case 7:
+                    exportCsv();
+                    break;
+                default:
+                    return false;
+            }
+            return true;
+        });
+        popup.show();
+    }
+
+    private void emissivityDialog() {
+        String[] labels = {"Matte tape 0.95", "Skin 0.98", "Oxidized metal 0.80",
+                "Solder / copper 0.15", "Custom\u2026"};
+        float[] values = {0.95f, 0.98f, 0.80f, 0.15f, -1f};
+        new AlertDialog.Builder(this)
+                .setTitle("Emissivity")
+                .setItems(labels, (d, which) -> {
+                    if (values[which] < 0) {
+                        numberDialog("Emissivity (0.01-1.00)", radiometry.emissivity, 0.01f, 1f,
+                                v -> { radiometry.emissivity = v; onRadiometryChanged(); });
+                    } else {
+                        radiometry.emissivity = values[which];
+                        onRadiometryChanged();
+                    }
+                })
+                .show();
+    }
+
+    private void numberDialog(String title, float value, float min, float max,
+                              java.util.function.Consumer<Float> apply) {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        input.setText(String.format(Locale.US, "%.2f", value));
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    try {
+                        float v = Float.parseFloat(input.getText().toString().trim());
+                        apply.accept(Math.max(min, Math.min(max, v)));
+                    } catch (NumberFormatException e) {
+                        toast("Not a number");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void calibrateDialog() {
+        MinieFrame f = view.frame();
+        if (f == null || Float.isNaN(f.centerC)) {
+            toast("No centre reading");
+            return;
+        }
+        float shown = Radiometry.correct(f.centerC, radiometry);
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        input.setText(String.format(Locale.US, "%.1f", shown));
+        new AlertDialog.Builder(this)
+                .setTitle("Offset calibration")
+                .setMessage("Centre reads " + String.format(Locale.US, "%.1f\u00b0C", shown)
+                        + ". Point at a reference and enter its true temperature.")
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    try {
+                        float trueC = Float.parseFloat(input.getText().toString().trim());
+                        radiometry.offsetC += trueC - shown;
+                        onRadiometryChanged();
+                    } catch (NumberFormatException e) {
+                        toast("Not a number");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private Radiometry.Settings loadRadiometry() {
+        Radiometry.Settings s = new Radiometry.Settings();
+        s.enabled = prefs.getBoolean("enabled", s.enabled);
+        s.emissivity = prefs.getFloat("emissivity", s.emissivity);
+        s.reflectedC = prefs.getFloat("reflected", s.reflectedC);
+        s.distanceM = prefs.getFloat("distance", s.distanceM);
+        s.humidity = prefs.getFloat("humidity", s.humidity);
+        s.offsetC = prefs.getFloat("offset", s.offsetC);
+        return s;
+    }
+
+    private void saveRadiometry() {
+        prefs.edit()
+                .putBoolean("enabled", radiometry.enabled)
+                .putFloat("emissivity", radiometry.emissivity)
+                .putFloat("reflected", radiometry.reflectedC)
+                .putFloat("distance", radiometry.distanceM)
+                .putFloat("humidity", radiometry.humidity)
+                .putFloat("offset", radiometry.offsetC)
+                .apply();
+    }
+
+    private void onRadiometryChanged() {
+        saveRadiometry();
+        view.setRadiometry(radiometry);
+        MinieFrame f = view.frame();
+        if (f != null) {
+            measurements.setText(measureText());
+            if (!frozen) updateStatus(f);
+        }
+    }
+
     private void showImageMenu() {
         PopupMenu popup = new PopupMenu(new ContextThemeWrapper(this, R.style.MiniEPopup), imageButton);
         Menu menu = popup.getMenu();
         menu.add(0, 1, 0, "Rotate: " + (rotation == 0 ? "0°" : rotation == 1 ? "90°" : rotation == 2 ? "180°" : "270°"));
         menu.add(0, 2, 1, "Flip H: " + (view.getFlipH() ? "on" : "off"));
         menu.add(0, 3, 2, "Flip V: " + (view.getFlipV() ? "on" : "off"));
+        menu.add(0, 4, 3, "Camera info");
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1:
@@ -525,12 +749,36 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                     view.setFlipV(!view.getFlipV());
                     reprocess();
                     break;
+                case 4:
+                    showCameraInfo();
+                    break;
                 default:
                     return false;
             }
             return true;
         });
         popup.show();
+    }
+
+    private void showCameraInfo() {
+        UvcBulk bulk = uvc;
+        if (bulk == null) {
+            toast("Camera not streaming");
+            return;
+        }
+        toast("Reading camera info…");
+        new Thread(() -> {
+            String report = bulk.readXuiInfo();
+            Log.d(TAG, "XU readback:\n" + report);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                new AlertDialog.Builder(this)
+                        .setTitle("Camera info")
+                        .setMessage(report)
+                        .setPositiveButton("Close", null)
+                        .show();
+            });
+        }, "minie-xui").start();
     }
 
     private static int toggleColor(boolean active) {
@@ -547,8 +795,28 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         updateStatus(f);
     }
 
+    private void showPaletteMenu(View anchor) {
+        PopupMenu popup = new PopupMenu(new ContextThemeWrapper(this, R.style.MiniEPopup), anchor);
+        Menu menu = popup.getMenu();
+        for (int i = 0; i < palettes.size(); i++) menu.add(0, i, 0, palettes.get(i).name);
+        menu.setGroupCheckable(0, true, true);
+        if (menu.findItem(paletteIndex) != null) menu.findItem(paletteIndex).setChecked(true);
+        popup.setOnMenuItemClickListener(item -> {
+            paletteIndex = item.getItemId();
+            view.setPalette(palettes.get(paletteIndex));
+            MinieFrame f = view.frame();
+            if (f != null) {
+                updateStatus(f);
+                measurements.setText(measureText());
+            }
+            return true;
+        });
+        popup.show();
+    }
+
     private void cyclePalette() {
         paletteIndex = (paletteIndex + 1) % palettes.size();
+        view.setRadiometry(radiometry);
         view.setPalette(palettes.get(paletteIndex));
         MinieFrame f = view.frame();
         if (f != null) updateStatus(f);
@@ -563,7 +831,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             if (uvc == null) connect();
         }
         status.setTextColor(frozen ? 0xFFFFB74D : 0xFF8D8D8D);
-        status.setText(frozen ? "Frozen — tap a pixel to measure" : "Live");
+        status.setText(frozen ? getString(R.string.status_frozen) : getString(R.string.status_live));
     }
 
     private void savePng() {
@@ -574,41 +842,110 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         }
 
         String name = "minie_" + System.currentTimeMillis() + ".png";
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
-                values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-                values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MiniE");
-                values.put(MediaStore.Images.Media.IS_PENDING, 1);
-                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) throw new IllegalStateException("MediaStore insert failed");
-                try {
-                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                        out.compress(Bitmap.CompressFormat.PNG, 100, os);
+        // PNG encoding and storage IO must not stall the UI thread.
+        new Thread(() -> {
+            String error = null;
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/MiniE");
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) throw new IllegalStateException("MediaStore insert failed");
+                    try {
+                        boolean ok;
+                        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                            ok = os != null && out.compress(Bitmap.CompressFormat.PNG, 100, os);
+                        }
+                        if (!ok) throw new IllegalStateException("PNG encode failed");
+                        ContentValues done = new ContentValues();
+                        done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        getContentResolver().update(uri, done, null, null);
+                    } catch (Exception e) {
+                        getContentResolver().delete(uri, null, null);
+                        throw e;
                     }
-                    ContentValues done = new ContentValues();
-                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
-                    getContentResolver().update(uri, done, null, null);
-                } catch (Exception e) {
-                    getContentResolver().delete(uri, null, null);
-                    throw e;
+                } else {
+                    File dir = new File(getExternalFilesDir(null), "Pictures");
+                    if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("mkdirs failed");
+                    boolean ok;
+                    try (FileOutputStream os = new FileOutputStream(new File(dir, name))) {
+                        ok = out.compress(Bitmap.CompressFormat.PNG, 100, os);
+                    }
+                    if (!ok) throw new IllegalStateException("PNG encode failed");
                 }
-            } else {
-                File dir = new File(getExternalFilesDir(null), "Pictures");
-                if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("mkdirs failed");
-                try (FileOutputStream os = new FileOutputStream(new File(dir, name))) {
-                    out.compress(Bitmap.CompressFormat.PNG, 100, os);
-                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            } finally {
+                out.recycle();
             }
-            toast("Saved " + name);
-        } catch (Exception e) {
-            toast("Save failed: " + e.getMessage());
-        }
+            String message = error == null ? "Saved " + name : "Save failed: " + error;
+            runOnUiThread(() -> toast(message));
+        }, "minie-save").start();
     }
 
+    private void exportCsv() {
+        MinieFrame f = view.frame();
+        if (f == null || f.tempC == null) {
+            toast("No temperature map");
+            return;
+        }
+        Radiometry.Settings snap = radiometry.copy();
+        String name = "minie_" + System.currentTimeMillis() + ".csv";
+        new Thread(() -> {
+            String error = null;
+            try {
+                StringBuilder sb = new StringBuilder(1 << 19);
+                sb.append("x,y,temp_c\n");
+                for (int y = 0; y < MinieFrame.H; y++) {
+                    for (int x = 0; x < MinieFrame.W; x++) {
+                        sb.append(x).append(',').append(y).append(',')
+                                .append(String.format(Locale.US, "%.2f",
+                                        Radiometry.correct(f.tempC[y * MinieFrame.W + x], snap)))
+                                .append('\n');
+                    }
+                }
+                byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                    values.put(MediaStore.Downloads.MIME_TYPE, "text/csv");
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, "Download/MiniE");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) throw new IllegalStateException("MediaStore insert failed");
+                    try {
+                        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                            if (os == null) throw new IllegalStateException("no output stream");
+                            os.write(bytes);
+                        }
+                        ContentValues done = new ContentValues();
+                        done.put(MediaStore.Downloads.IS_PENDING, 0);
+                        getContentResolver().update(uri, done, null, null);
+                    } catch (Exception e) {
+                        getContentResolver().delete(uri, null, null);
+                        throw e;
+                    }
+                } else {
+                    File dir = new File(getExternalFilesDir(null), "Download");
+                    if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("mkdirs failed");
+                    try (FileOutputStream os = new FileOutputStream(new File(dir, name))) {
+                        os.write(bytes);
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            String message = error == null ? "Saved " + name : "Export failed: " + error;
+            runOnUiThread(() -> toast(message));
+        }, "minie-export").start();
+    }
+
+
     private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+        Toast.makeText(getApplicationContext(), text, Toast.LENGTH_SHORT).show();
     }
 
     private static String px(int x, int y) {
@@ -654,7 +991,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         super.onDestroy();
         stopStream();
         unregisterUsbReceiver();
-        pipeline.shutdownNow();
+        if (pipeline != null) pipeline.shutdownNow();
+        if (enhance != null) enhance.close();
     }
 
     private int dp(int v) {
