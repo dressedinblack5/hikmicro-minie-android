@@ -53,8 +53,9 @@ permission. Then:
 | **Save** | PNG to `Pictures/MiniE` (API 29+) or app-external `Pictures/`; horizontal colour bar, HI/LO range and markers baked in |
 | **Rotate** | 90° steps |
 | **Raw** | bypass EMA, CLAHE, sharp and SuperIR; off by default |
-| **Enhance** | one menu for EMA (α 0.35, off by default), Sharp (on by default), SuperIR (2x → 4x → off → 2x, 2x by default) and CLAHE (clipLimit 3, 8x8 tiles, off by default) |
+| **Enhance** | one menu for EMA (α 0.35, off by default), Sharp (on by default), SuperIR (2x → 4x → off → 2x, 2x by default) and CLAHE (clipLimit 2, 8x8 tiles, off by default) |
 | **Center** | show/hide the centre-temperature cross (off by default) |
+| **Measure** | approximate radiometric correction (emissivity presets, reflected temperature, distance, humidity), 1-point offset calibration and CSV export of the temperature matrix (Download/MiniE); correction off by default |
 | tap image | add a marker at that pixel with a rotating colour and show its temperature |
 | long-press image | remove the nearest marker and clear its readout |
 
@@ -64,9 +65,9 @@ it never covers scene pixels. The measurement line shows the latest tap result,
 or the scene mean when no marker is active; centre/hot/cold readings stay on their
 markers and the colour bar. Taps accumulate
 coloured markers; long-press removes the nearest one. The status bar shows
-palette, frame count, measured fps and the active enhancement flags, plus
+palette, frame count, read/display fps and the active enhancement flags, plus
 `no OpenCV` if the native library failed to load. The image
-is auto-gained per frame (min → max counts).
+is auto-gained per frame (1st–99th percentile of counts).
 
 The screen stays on while the app is open. Unplugging the camera stops the
 stream and shows a waiting message; replugging it resumes streaming
@@ -89,12 +90,15 @@ official camera app can claim the device.
 - `Palettes` — built-in Iron ramp + `assets/colormaps/*.txt`: the 12 desktop
   OpenCV LUTs in the desktop order, then the 8 HIK LUTs (including the
   `MultiYLBule` typo), then Gray.
-- `Enhance` — the desktop `_norm_display` order: auto-level → EMA → CLAHE →
-  unsharp → SuperIR. Raw mode returns the plain normalised frame.
+- `Enhance` — the desktop `_norm_display` order: percentile auto-level → EMA → CLAHE →
+  unsharp → SuperIR; with SuperIR on, Sharp runs on the upscaled image instead. Raw mode returns the plain normalised frame.
 - `SuperRes` — bundled FSRCNN x2/x4 graphs are cut after their last convolution
   because stock OpenCV DNN has no DepthToSpace layer; the depth-to-space shuffle
   and scalar bias are applied in Java. `assets/models/*.pb` are the cut graphs.
-- `ThermalView` — nearest-neighbour bitmap (96/192/384 px depending on SR),
+- `Radiometry` - approximate Planck (10 um band-effective) correction of the firmware
+  temperatures with emissivity, reflected temperature, distance and humidity, plus a
+  user offset; a pure-Java class with unit tests. Not a calibrated radiometer.
+- `ThermalView` - nearest-neighbour bitmap (96/192/384 px depending on SR),
   hot/cold/centre crosses and rotating-colour tap markers on the 96-grid, colour
   bar with HI/LO temperatures.
 
