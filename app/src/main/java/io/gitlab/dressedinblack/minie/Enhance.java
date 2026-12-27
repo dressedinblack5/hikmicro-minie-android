@@ -14,8 +14,8 @@ import java.util.Arrays;
 
 /**
  * Live display pipeline, mirroring thermal_viewer.py's _norm_display:
- * counts -> grey (smoothed percentile stretch) -> EMA -> denoise -> CLAHE ->
- * SuperIR -> unsharp (unsharp runs at 96px when SuperIR is off).
+ * counts -> grey (smoothed percentile stretch) -> EMA -> CLAHE (with bilateral
+ * denoise) -> SuperIR -> unsharp (unsharp runs at 96px when SuperIR is off).
  *
  * <p>Raw mode skips every correction and returns the plain normalised frame.
  */
@@ -40,12 +40,15 @@ final class Enhance {
     private SuperRes sr2, sr4;
     private volatile boolean sr2Failed, sr4Failed, released;
 
-    /** Defaults match the desktop app: smoothing off, sharpening on, SuperIR 2x. */
+    /** Defaults: auto-level, Sharp on, SuperIR 2x. */
     volatile boolean smooth;
     volatile boolean claheOn;
     volatile boolean sharp = true;
     volatile int scale = 2;
     volatile boolean raw;
+    /** Manual fixed count range for level/span; false = auto 1st-99th percentile stretch. */
+    volatile boolean levelLocked;
+    volatile int levelLo, levelHi;
     private volatile String srError;
 
     Enhance(AssetManager assets) {
@@ -74,6 +77,13 @@ final class Enhance {
         sr2Failed = sr4Failed = false;
     }
 
+    /** Fix the display count range (level/span). Pass locked=false to return to auto. */
+    void setLevelSpan(boolean locked, int lo, int hi) {
+        levelLocked = locked && hi > lo;
+        levelLo = lo;
+        levelHi = hi;
+    }
+
     String srError() {
         return srError;
     }
@@ -96,10 +106,10 @@ final class Enhance {
 
     synchronized byte[] process(MinieFrame f) {
         if (released || raw) return gray(f);
-        byte[] g = stretchSmoothed(f);
+        byte[] g = levelLocked && levelHi > levelLo ? stretch(f, levelLo, levelHi) : stretchSmoothed(f);
         if (smooth) g = ema(g);
-        // Denoise first: CLAHE/SuperIR amplify sensor noise into fake detail.
-        if (cv && (claheOn || scale > 1)) g = denoise(g);
+        // CLAHE amplifies sensor noise; SuperIR alone does not need the hotspot-smearing prefilter.
+        if (cv && claheOn) g = denoise(g);
         if (claheOn && cv) g = applyClahe(g);
         // One Sharp stage, at the resolution that matters: before SR when it is off,
         // on the upscaled image when it is on (sharpening 96px first is diluted by SR).

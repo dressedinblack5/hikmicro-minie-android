@@ -1,6 +1,7 @@
 package io.gitlab.dressedinblack.minie;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -51,5 +52,21 @@ public class EnhanceTest {
         assertEquals(255, g[counts.length - 1] & 0xFF);
         assertEquals(0, g[50]);
         assertEquals(255, g[counts.length - 51] & 0xFF);
+    }
+
+    @Test
+    public void fixedLevelSpanClampsMockFrameExtremes() {
+        MinieFrame f = MinieFrame.decode(MockFrame.raw());
+        byte[] g = Enhance.stretch(f, 1600, 3200);
+        boolean sawCold = false;
+        boolean sawHot = false;
+        for (byte b : g) {
+            int v = b & 0xFF;
+            if (v == 0) sawCold = true;
+            if (v == 255) sawHot = true;
+        }
+        // MockFrame has counts below 1600 (cold spot) and above 3200 (warm block/peak).
+        assertTrue(sawCold);
+        assertTrue(sawHot);
     }
 }
