@@ -70,6 +70,10 @@ public final class ThermalView extends View {
     private int markerSeq;
     private boolean showCenter;
     private volatile boolean flipH, flipV;
+    /** Isotherm highlight: pixels at/above this temperature are painted magenta. */
+    private volatile boolean isothermOn;
+    private float isothermTempC = 40f;
+    private static final int ISOTHERM_COLOR = 0xFFFF00FF;
     private int[] hist;
     private Radiometry.Settings radiometry;
     private OnPixelTap tapListener;
@@ -147,6 +151,25 @@ public final class ThermalView extends View {
         return flipV;
     }
 
+    public void setIsotherm(boolean on, float thresholdC) {
+        isothermOn = on;
+        isothermTempC = thresholdC;
+        if (enhanced != null) renderPixels();
+        invalidate();
+    }
+
+    public boolean isIsothermOn() {
+        return isothermOn;
+    }
+
+    boolean isIsothermApplied() {
+        return isothermOn && size > 0 && frame != null && frame.tempC != null;
+    }
+
+    public float getIsothermTempC() {
+        return isothermTempC;
+    }
+
     public void setFrame(MinieFrame f) {
         frame = f;
         invalidate();
@@ -170,8 +193,6 @@ public final class ThermalView extends View {
         }
         enhanced = gray;
         hist = histogramOf(gray);
-        // SR output is meant to be viewed smoothly; the native 96px grid stays crisp blocks.
-        bitmapPaint.setFilterBitmap(size > MinieFrame.W);
         if (palette != null) renderPixels();
         invalidate();
     }
@@ -179,6 +200,7 @@ public final class ThermalView extends View {
     private void renderPixels() {
         if (palette == null || enhanced == null || bitmap == null) return;
         colorizeInto(enhanced, size, pixels);
+        applyIsotherm();
         bitmap.setPixels(pixels, 0, size, 0, 0, size, size);
     }
 
@@ -205,9 +227,62 @@ public final class ThermalView extends View {
         enhanced = gray;
         hist = histogram;
         pixels = argbPixels;
-        bitmapPaint.setFilterBitmap(size > MinieFrame.W);
+        applyIsotherm();
         bitmap.setPixels(pixels, 0, size, 0, 0, size, size);
         invalidate();
+    }
+
+    /** Highlights pixels at/above the isotherm threshold in the rendered pixel array.
+     *  Mirrors {@link #colorizeInto}: iterate display pixels and map each back to its
+     *  source pixel, so the highlight lands on the same displayed cell as the data. */
+    private void applyIsotherm() {
+        if (!isothermOn || Float.isNaN(isothermTempC) || frame == null || frame.tempC == null || pixels == null) return;
+        if (size <= 0 || size % MinieFrame.W != 0) return;
+        // Isotherm thresholds are in displayed (radiometry-corrected) degrees,
+        // the same scale as markers, while tempC is raw firmware degrees.
+        // Convert the threshold once by binary search instead of correcting
+        // every pixel with the Planck model.
+        float rawThreshold = isothermTempC;
+        if (radiometry != null) {
+            double lo = -100, hi = 1200;
+            if (temp((float) lo) >= isothermTempC) {
+                rawThreshold = (float) lo;
+            } else if (temp((float) hi) < isothermTempC) {
+                rawThreshold = (float) (hi + 1);
+            } else {
+                for (int i = 0; i < 60; i++) {
+                    double mid = (lo + hi) / 2;
+                    if (temp((float) mid) < isothermTempC) lo = mid; else hi = mid;
+                }
+                rawThreshold = (float) ((lo + hi) / 2);
+            }
+        }
+        int n = size;
+        int factor = n / MinieFrame.W;
+        int w = MinieFrame.W;
+        int h = MinieFrame.H;
+        boolean fh = flipH, fv = flipV;
+        int rot = rotation;
+        for (int dy = 0; dy < n; dy++) {
+            for (int dx = 0; dx < n; dx++) {
+                // Same display->source mapping as colorizeInto, on the rendered
+                // size, then downsample to the 96x96 temperature grid.
+                int fx = fh ? n - 1 - dx : dx;
+                int fy = fv ? n - 1 - dy : dy;
+                int sxn, syn;
+                switch (rot) {
+                    case 1: sxn = fy; syn = n - 1 - fx; break;
+                    case 2: sxn = n - 1 - fx; syn = n - 1 - fy; break;
+                    case 3: sxn = n - 1 - fy; syn = fx; break;
+                    default: sxn = fx; syn = fy;
+                }
+                int sx = Math.max(0, Math.min(w - 1, sxn / factor));
+                int sy = Math.max(0, Math.min(h - 1, syn / factor));
+                float t = frame.tempC[sy * w + sx];
+                if (Float.isNaN(t) || t < rawThreshold) continue;
+                pixels[dy * n + dx] = ISOTHERM_COLOR;
+            }
+        }
     }
 
     static int[] histogramOf(byte[] gray) {
@@ -345,8 +420,8 @@ public final class ThermalView extends View {
     private void drawHistogram(Canvas canvas, float canvasH, float top) {
         if (enhanced == null || palette == null) return;
         float strip = textPaint.getTextSize();
-        float barH = strip * 2;
-        if (top + barH + dp(2) > canvasH) return;
+        float barH = Math.min(strip * 2, canvasH - top - dp(2));
+        if (barH < dp(8)) return;
 
         // Histogram is built on the pipeline thread; fall back to computing it
         // here only for frames that arrived without one.

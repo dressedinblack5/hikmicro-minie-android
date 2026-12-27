@@ -31,6 +31,14 @@ echo "sdk.dir=$HOME/.local/android-sdk" > local.properties
 
 Unit tests run on the host JVM; they need no camera.
 
+Debug builds can render a synthetic frame without a camera (`MOCK` in the footer):
+
+```bash
+adb shell am start -S -n io.gitlab.dressedinblack.minie/.MainActivity --ez mock true
+```
+
+Launching normally returns to the camera.
+
 ## Install
 
 ```bash
@@ -54,6 +62,8 @@ permission. Then:
 | **Rotate** | 90° steps |
 | **Raw** | bypass EMA, CLAHE, sharp and SuperIR; off by default |
 | **Enhance** | one menu for EMA (α 0.35, off by default), Sharp (on by default), SuperIR (2x → 4x → off → 2x, 2x by default) and CLAHE (clipLimit 2, 8x8 tiles, off by default) |
+| **Level/Span** | fixed display count range under **View**; counts below min map to cold, above max to hot (manual level/span) |
+| **Isotherm** | highlight pixels at/above a threshold temperature under **View** |
 | **Center** | show/hide the centre-temperature cross (off by default) |
 | **Measure** | approximate radiometric correction (emissivity presets, reflected temperature, distance, humidity), 1-point offset calibration and CSV export of the temperature matrix (Download/MiniE); correction off by default |
 | tap image | add a marker at that pixel with a rotating colour and show its temperature |
@@ -90,8 +100,8 @@ official camera app can claim the device.
 - `Palettes` — built-in Iron ramp + `assets/colormaps/*.txt`: the 12 desktop
   OpenCV LUTs in the desktop order, then the 8 HIK LUTs (including the
   `MultiYLBule` typo), then Gray.
-- `Enhance` — the desktop `_norm_display` order: percentile auto-level → EMA → CLAHE →
-  unsharp → SuperIR; with SuperIR on, Sharp runs on the upscaled image instead. Raw mode returns the plain normalised frame.
+- `Enhance` — percentile auto-level → EMA → CLAHE → SuperIR → unsharp; bilateral
+  denoise runs only before CLAHE, and with SuperIR on Sharp runs at the upscaled size. Raw mode returns the plain normalised frame.
 - `SuperRes` — bundled FSRCNN x2/x4 graphs are cut after their last convolution
   because stock OpenCV DNN has no DepthToSpace layer; the depth-to-space shuffle
   and scalar bias are applied in Java. `assets/models/*.pb` are the cut graphs.
@@ -109,7 +119,7 @@ official camera app can claim the device.
   never been checked against a reference; treat readings as relative.
 - **Never measure temperature on a SuperIR-upscaled image.** Tap measurements
   and the colour bar use the original 96x96 temperature map even when SR is on.
-- No video recording, isotherm or gamma/contrast/level controls in v1.
+- No video recording or gamma/contrast controls in v1.
 - arm64-v8a only (OpenCV's native library is ~20 MB per ABI).
 - Built for a 96x96 core only; other sensor sizes are out of scope.
 

@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
@@ -68,7 +69,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private Enhance enhance;
     private Button enhanceButton, centerButton, rawButton, saveButton, imageButton, measureButton;
     private int paletteIndex;
-    private int rotation;
+    private int rotation = 1;
     private volatile boolean frozen;
     private boolean showCenter;
     private volatile int frames;
@@ -86,6 +87,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private ExecutorService pipeline;
     private SharedPreferences prefs;
     private Radiometry.Settings radiometry;
+    private boolean mock;
+    private volatile Thread mockThread;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -95,6 +98,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         enhance = new Enhance(getAssets());
         prefs = getSharedPreferences("radiometry", MODE_PRIVATE);
         radiometry = loadRadiometry();
+        mock = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && getIntent().getBooleanExtra("mock", false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -182,6 +187,11 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         status.setTextColor(0xFF8D8D8D);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         status.setPadding(dp(16), dp(2), dp(16), dp(12));
+        // Keep the status line clear of the gesture bar (insets are consumed by the decor pre-API 30).
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.bottomMargin = dp(28);
+        status.setLayoutParams(statusLp);
         status.setFontFeatureSettings("tnum");
 
         root.addView(view);
@@ -192,20 +202,29 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         setContentView(root);
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             androidx.core.graphics.Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            // Gesture nav reports a 0 bottom inset while the bar still overlays
+            // the status line; keep a minimum clearance so it stays readable.
+            int bottom = Math.max(bars.bottom, dp(28));
+            v.setPadding(bars.left, bars.top, bars.right, bottom);
             return WindowInsetsCompat.CONSUMED;
         });
         if (savedInstanceState != null) {
             paletteIndex = savedInstanceState.getInt("palette", 0);
-            rotation = savedInstanceState.getInt("rotation", 0);
+            rotation = savedInstanceState.getInt("rotation", rotation);
             showCenter = savedInstanceState.getBoolean("center", false);
             enhance.smooth = savedInstanceState.getBoolean("smooth", enhance.smooth);
             enhance.claheOn = savedInstanceState.getBoolean("clahe", enhance.claheOn);
             enhance.sharp = savedInstanceState.getBoolean("sharp", enhance.sharp);
             enhance.raw = savedInstanceState.getBoolean("raw", enhance.raw);
             enhance.scale = savedInstanceState.getInt("scale", enhance.scale);
-            view.setFlipH(savedInstanceState.getBoolean("flipH", false));
+            enhance.levelLocked = savedInstanceState.getBoolean("levelLocked", false);
+            enhance.levelLo = savedInstanceState.getInt("levelLo", enhance.levelLo);
+            enhance.levelHi = savedInstanceState.getInt("levelHi", enhance.levelHi);
+            if (enhance.levelLocked && enhance.levelHi <= enhance.levelLo) enhance.levelLocked = false;
+            view.setFlipH(savedInstanceState.getBoolean("flipH", view.getFlipH()));
             view.setFlipV(savedInstanceState.getBoolean("flipV", false));
+            view.setIsotherm(savedInstanceState.getBoolean("isothermOn", false),
+                    savedInstanceState.getFloat("isothermTempC", view.getIsothermTempC()));
         }
         pipeline = Executors.newSingleThreadExecutor(r -> new Thread(r, "minie-enhance"));
         view.setRadiometry(radiometry);
@@ -215,7 +234,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         updateButtons();
 
         registerUsbReceiver();
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (mock) {
+            startMock();
+        } else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
         } else {
             connect();
@@ -303,6 +324,10 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private void connect() {
+        if (mock) {
+            if (mockThread == null) startMock();
+            return;
+        }
         UsbManager manager = (UsbManager) getSystemService(Context.USB_SERVICE);
         UsbDevice device = findCamera(manager);
         if (device == null) {
@@ -336,6 +361,25 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         return false;
     }
 
+    private void startMock() {
+        stopStream();
+        enhance.reset();
+        status.setText("Mock frame");
+        byte[] raw = MockFrame.raw();
+        Thread t = new Thread(() -> {
+            while (mockThread == Thread.currentThread()) {
+                onFrame(raw);
+                try {
+                    Thread.sleep(40);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "minie-mock");
+        mockThread = t;
+        t.start();
+    }
+
     private void startStream(UsbDevice device) {
         stopStream();
         enhance.reset();
@@ -353,6 +397,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     }
 
     private void stopStream() {
+        Thread mock = mockThread;
+        mockThread = null;
+        if (mock != null) mock.interrupt();
         UvcBulk old = uvc;
         uvc = null;
         pending.set(null);
@@ -372,7 +419,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
 
     @Override
     public void onFrame(byte[] data) {
-        if (frozen || uvc == null) return;
+        if (frozen || (uvc == null && mockThread == null)) return;
         MinieFrame f;
         try {
             f = MinieFrame.decode(data);
@@ -436,7 +483,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             int shot = frames;
             runOnUiThread(() -> {
                 // A frozen view holds its own frame and has no stream (onPause closed it).
-                if (uvc == null && !frozen) return;
+                if (uvc == null && mockThread == null && !frozen) return;
                 view.setRendered(f, enhanced, pixels, histogram);
                 long now = System.currentTimeMillis();
                 if (shownSince == 0) shownSince = now;
@@ -499,6 +546,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
     private String flags() {
         StringBuilder sb = new StringBuilder();
         if (!enhance.available()) sb.append(" · no OpenCV");
+        if (mock) sb.append(" · MOCK");
         if (enhance.raw) {
             sb.append(" · RAW");
         } else {
@@ -509,7 +557,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             if (view.getFlipH()) sb.append(" · FlipH");
             if (view.getFlipV()) sb.append(" · FlipV");
             if (enhance.srError() != null) sb.append(" · SR failed");
+            if (enhance.levelLocked) sb.append(" · L/S").append(enhance.levelLo).append('-').append(enhance.levelHi);
         }
+        if (view.isIsothermApplied()) sb.append(" · ISO").append(ThermalView.fmt(view.getIsothermTempC()));
         return sb.toString();
     }
 
@@ -518,7 +568,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         enhanceButton.setText(getString(R.string.btn_enhance));
         enhanceButton.setTextColor(toggleColor(enhanceOn));
         enhanceButton.setBackground(toggleBg(enhanceOn));
-        boolean imageOn = rotation != 0 || view.getFlipH() || view.getFlipV();
+        boolean imageOn = rotation != 0 || view.getFlipH() || view.getFlipV()
+                || enhance.levelLocked || view.isIsothermOn();
         imageButton.setText(getString(R.string.btn_view));
         imageButton.setTextColor(toggleColor(imageOn));
         imageButton.setBackground(toggleBg(imageOn));
@@ -590,7 +641,8 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         menu.add(0, 4, 3, "Distance: " + String.format(Locale.US, "%.1f m", radiometry.distanceM));
         menu.add(0, 5, 4, "Humidity: " + Math.round(radiometry.humidity * 100) + "%");
         menu.add(0, 6, 5, "Offset: " + String.format(Locale.US, "%+.1f\u00b0C", radiometry.offsetC));
-        menu.add(0, 7, 6, "Export CSV");
+        menu.add(0, 7, 6, "Reset Offset");
+        menu.add(0, 8, 7, "Export CSV");
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1:
@@ -616,6 +668,10 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                     calibrateDialog();
                     break;
                 case 7:
+                    radiometry.offsetC = 0f;
+                    onRadiometryChanged();
+                    break;
+                case 8:
                     exportCsv();
                     break;
                 default:
@@ -671,20 +727,24 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             toast("No centre reading");
             return;
         }
-        float shown = Radiometry.correct(f.centerC, radiometry);
+        // Show the RAW firmware centre temperature (no offset applied) so the
+        // user calibrates against what the sensor actually reports, not an
+        // already-shifted value. Offset is set directly, not accumulated, so
+        // repeated calibrations with noisy readings cannot drift it crazy.
+        float rawCenterC = f.centerC;
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
                 | InputType.TYPE_NUMBER_FLAG_SIGNED);
-        input.setText(String.format(Locale.US, "%.1f", shown));
+        input.setText(String.format(Locale.US, "%.1f", rawCenterC));
         new AlertDialog.Builder(this)
                 .setTitle("Offset calibration")
-                .setMessage("Centre reads " + String.format(Locale.US, "%.1f\u00b0C", shown)
-                        + ". Point at a reference and enter its true temperature.")
+                .setMessage("Centre reads " + String.format(Locale.US, "%.1f\u00b0C", rawCenterC)
+                        + " raw. Enter the true temperature of that point.")
                 .setView(input)
                 .setPositiveButton("OK", (d, w) -> {
                     try {
                         float trueC = Float.parseFloat(input.getText().toString().trim());
-                        radiometry.offsetC += trueC - shown;
+                        radiometry.offsetC = trueC - rawCenterC;
                         onRadiometryChanged();
                     } catch (NumberFormatException e) {
                         toast("Not a number");
@@ -718,6 +778,7 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
 
     private void onRadiometryChanged() {
         saveRadiometry();
+        updateButtons();
         view.setRadiometry(radiometry);
         MinieFrame f = view.frame();
         if (f != null) {
@@ -732,7 +793,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         menu.add(0, 1, 0, "Rotate: " + (rotation == 0 ? "0°" : rotation == 1 ? "90°" : rotation == 2 ? "180°" : "270°"));
         menu.add(0, 2, 1, "Flip H: " + (view.getFlipH() ? "on" : "off"));
         menu.add(0, 3, 2, "Flip V: " + (view.getFlipV() ? "on" : "off"));
-        menu.add(0, 4, 3, "Camera info");
+        menu.add(0, 4, 3, "Level/Span: " + (enhance.levelLocked ? "on" : "off"));
+        menu.add(0, 5, 4, "Isotherm: " + (view.isIsothermOn() ? "on" : "off"));
+        menu.add(0, 6, 5, "Camera info");
         popup.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1:
@@ -750,6 +813,19 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
                     reprocess();
                     break;
                 case 4:
+                    if (!enhance.levelLocked) {
+                        showLevelSpanDialog();
+                    } else {
+                        enhance.levelLocked = false;
+                        reprocess();
+                    }
+                    break;
+                case 5:
+                    view.setIsotherm(!view.isIsothermOn(), view.getIsothermTempC());
+                    if (view.isIsothermOn()) showIsothermDialog();
+                    reprocess();
+                    break;
+                case 6:
                     showCameraInfo();
                     break;
                 default:
@@ -758,6 +834,68 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
             return true;
         });
         popup.show();
+    }
+
+    private void showLevelSpanDialog() {
+        MinieFrame f = view.frame();
+        int defLo = f != null ? f.min : 0;
+        int defHi = f != null ? f.max : 6000;
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(16), dp(8), dp(16), dp(8));
+        EditText loIn = new EditText(this);
+        loIn.setInputType(InputType.TYPE_CLASS_NUMBER);
+        loIn.setText(String.valueOf(defLo));
+        EditText hiIn = new EditText(this);
+        hiIn.setInputType(InputType.TYPE_CLASS_NUMBER);
+        hiIn.setText(String.valueOf(defHi));
+        container.addView(loIn);
+        container.addView(hiIn);
+        new AlertDialog.Builder(this)
+                .setTitle("Level / Span (counts)")
+                .setMessage("Fixed display range: counts below min map to cold, above max to hot.")
+                .setView(container)
+                .setPositiveButton("OK", (d, w) -> {
+                    try {
+                        int lo = Integer.parseInt(loIn.getText().toString().trim());
+                        int hi = Integer.parseInt(hiIn.getText().toString().trim());
+                        if (hi <= lo) {
+                            toast("Max must be greater than min");
+                            return;
+                        }
+                        enhance.setLevelSpan(true, lo, hi);
+                        reprocess();
+                    } catch (NumberFormatException e) {
+                        toast("Not a number");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showIsothermDialog() {
+        MinieFrame f = view.frame();
+        float def = f != null && !Float.isNaN(f.tempMax) ? Radiometry.correct(f.tempMax, radiometry) : 40f;
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        input.setText(String.format(Locale.US, "%.1f", def));
+        new AlertDialog.Builder(this)
+                .setTitle("Isotherm threshold (\u00b0C)")
+                .setMessage("Highlight pixels at or above this temperature.")
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    try {
+                        float v = Float.parseFloat(input.getText().toString().trim());
+                        view.setIsotherm(true, v);
+                        reprocess();
+                    } catch (NumberFormatException e) {
+                        toast("Not a number");
+                        view.setIsotherm(false, view.getIsothermTempC());
+                    }
+                })
+                .setNegativeButton("Cancel", (d, w) -> view.setIsotherm(false, view.getIsothermTempC()))
+                .show();
     }
 
     private void showCameraInfo() {
@@ -957,7 +1095,9 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         super.onResume();
         if (usbReceiver == null) registerUsbReceiver();
         // While frozen we hold the last frame, so leave the camera closed until unfreeze.
-        if (!frozen && uvc == null
+        if (mock) {
+            if (!frozen && mockThread == null) startMock();
+        } else if (!frozen && uvc == null
                 && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             connect();
         }
@@ -982,8 +1122,13 @@ public final class MainActivity extends Activity implements UvcBulk.Listener {
         outState.putBoolean("sharp", enhance.sharp);
         outState.putBoolean("raw", enhance.raw);
         outState.putInt("scale", enhance.scale);
+        outState.putBoolean("levelLocked", enhance.levelLocked);
+        outState.putInt("levelLo", enhance.levelLo);
+        outState.putInt("levelHi", enhance.levelHi);
         outState.putBoolean("flipH", view.getFlipH());
         outState.putBoolean("flipV", view.getFlipV());
+        outState.putBoolean("isothermOn", view.isIsothermOn());
+        outState.putFloat("isothermTempC", view.getIsothermTempC());
     }
 
     @Override
